@@ -35,7 +35,7 @@ Below is a window capture from one start to finish run of the tool. This workflo
 
 ### Install on MacOS
 
-Download the ror executable. There are two executables, one for Intel (amd64) and one for the M1/M2 line of MacOS (arm64). Copy the file to a folder like /usr/local/bin/ that is in your path. This will make it easier afterwards to work with the tool as you can use `ror` instead of the full path. You may need to install 'wget' first (e.g. brew install wget).
+Download the ror executable. There are two executables, one for Intel (amd64) and one for the M-series of MacOS (arm64). Copy the file to a folder like /usr/local/bin/ that is in your path. This will make it easier afterwards to work with the tool as you can use `ror` instead of the full path. You may need to install 'wget' first (e.g. brew install wget).
 
 ```bash
 # Intel-based mac (amd64)
@@ -83,7 +83,7 @@ Use the provided Makefile to build ror for all three platforms.
 You might need to code sign the application with:
 
 ```bash
-codesign --force --deep --sign - /usr/local/bin/ror
+sudo codesign --force --deep --sign - /usr/local/bin/ror
 ```
 
 
