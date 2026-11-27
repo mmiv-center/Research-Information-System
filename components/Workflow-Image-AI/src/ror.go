@@ -4048,9 +4048,9 @@ func getDetailedStatusInfo(config Config) string {
 	return statusInfo
 }
 
-func isFlagPassed(name string) bool {
+func isFlagPassed(flagSet *flag.FlagSet, name string) bool {
 	found := false
-	flag.Visit(func(f *flag.Flag) {
+	flagSet.Visit(func(f *flag.Flag) {
 		if f.Name == name {
 			found = true
 		}
@@ -4912,10 +4912,10 @@ func main() {
 				config.Viewer.Clip[1] = float32(config_clip_1)
 			}
 			// check if the user provided this argument, only change if that is the case (don't change the value if some clips exists from before)
-			if isFlagPassed("clip0") {
+			if isFlagPassed(configCommand, "clip0") {
 				config.Viewer.Clip[0] = float32(config_clip_0)
 			}
-			if isFlagPassed("clip1") {
+			if isFlagPassed(configCommand, "clip1") {
 				config.Viewer.Clip[1] = float32(config_clip_1)
 			}
 			if project_name_string != "" {
