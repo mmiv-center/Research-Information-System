@@ -1011,6 +1011,14 @@ func mapGrayLevel(v uint16, min2, denom int64) int {
 	return pos
 }
 
+var grayLevelStyleTags = func() [256]string {
+	var tags [256]string
+	for level := range tags {
+		tags[level] = fmt.Sprintf("#%02x%02x%02x", level, level, level)
+	}
+	return tags
+}()
+
 // decodeGray16 flattens a *image.Gray16 into a row-major []uint16. image.Gray16
 // stores 2 bytes per pixel in big-endian order (Pix is []uint8), so each 16-bit
 // value is reconstructed from two bytes.
@@ -1025,6 +1033,11 @@ func decodeGray16(g16 *image.Gray16) []uint16 {
 		}
 	}
 	return pix
+}
+
+// signed16GrayValue maps signed 16-bit pixel ordering to the unsigned Gray16 range.
+func signed16GrayValue(v uint16) uint16 {
+	return v ^ 0x8000
 }
 
 // grayWindow computes a display window [min2, max99] from a percentile clip of
@@ -1193,12 +1206,6 @@ func printImage2RunesHalfBlocks(g16 *image.Gray16, clip []float32, padVal int) s
 		denom = 1
 	}
 
-	// tview style-tag color spec for a level: "#rrggbb"; "-" resets that color.
-	levelTag := func(v uint16) string {
-		l := mapGrayLevel(v, min2, denom)
-		return fmt.Sprintf("#%02x%02x%02x", l, l, l)
-	}
-
 	buf := new(bytes.Buffer)
 	for y := 0; y < cells; y++ {
 		for x := 0; x < w; x++ {
@@ -1212,11 +1219,11 @@ func printImage2RunesHalfBlocks(g16 *image.Gray16, clip []float32, padVal int) s
 			}
 			fg := "-"
 			if !topPad {
-				fg = levelTag(top)
+				fg = grayLevelStyleTags[mapGrayLevel(top, min2, denom)]
 			}
 			bg := "-"
 			if !botPad {
-				bg = levelTag(bot)
+				bg = grayLevelStyleTags[mapGrayLevel(bot, min2, denom)]
 			}
 			buf.WriteString("[")
 			buf.WriteString(fg)
@@ -1316,9 +1323,11 @@ func showDataset(dataset dicom.Dataset, counter int, path string, info string, v
 	}
 	// This value seems to be defined in the original data format (before complement-2)
 	var PixelPaddingValue int = 0
+	var hasPixelPaddingValue bool
 	PixelPaddingValueVal, err := dataset.FindElementByTag(tag.PixelPaddingValue)
 	if err == nil {
 		PixelPaddingValue = dicom.MustGetInts(PixelPaddingValueVal.Value)[0]
+		hasPixelPaddingValue = true
 	}
 
 	//langFmt := message.NewPrinter(language.English)
@@ -1365,6 +1374,36 @@ func showDataset(dataset dicom.Dataset, counter int, path string, info string, v
 			img, err = native_img.GetImage()
 			if err != nil {
 				fmt.Println(err)
+			}
+		} else if convertHere && PixelRepresentation == 1 {
+			native_img, err := fr.GetNativeFrame()
+			if err != nil {
+				fmt.Println(err)
+				continue
+			}
+			if native_img.BitsPerSample() == 16 {
+				rawData, ok := native_img.RawDataSlice().([]uint16)
+				if !ok || len(rawData) != native_img.Rows()*native_img.Cols() {
+					fmt.Println("Error: Could not convert signed 16-bit raw data")
+					continue
+				}
+				signedImage := image.NewGray16(image.Rect(0, 0, native_img.Cols(), native_img.Rows()))
+				for idx, value := range rawData {
+					gray := signed16GrayValue(value)
+					signedImage.SetGray16(idx%native_img.Cols(), idx/native_img.Cols(), color.Gray16{Y: gray})
+				}
+				img = signedImage
+				if hasPixelPaddingValue {
+					PixelPaddingValue = int(signed16GrayValue(uint16(PixelPaddingValue)))
+				} else {
+					// 32768 disables padding blanking in the renderer.
+					PixelPaddingValue = 32768
+				}
+			} else {
+				img, err = fr.GetImage()
+				if err != nil {
+					fmt.Println(err)
+				}
 			}
 		} else {
 			img, err = fr.GetImage() // The Go image.Image for this frame
@@ -1874,7 +1913,7 @@ func dataSets(config Config, previous map[string]map[string]SeriesInfo, processC
 	for p := range input_path_list {
 		err := filepath.Walk(input_path_list[p], func(path string, info os.FileInfo, err error) error {
 			//fmt.Println(path)
-			if info.IsDir() && (info.Name() == ".DS_Store" || info.Name() == "$RECYCLE.BIN") {
+			if info.IsDir() && (info.Name() == ".DS_Store" || info.Name() == "$RECYCLE.BIN" || info.Name() == ".git") {
 				return filepath.SkipDir
 			}
 			if info.IsDir() {
