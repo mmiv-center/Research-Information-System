@@ -64,6 +64,9 @@ var own_name string = "ror"
 // if we need an mcp server supporting http, by default use stdin/stdout
 var mcp_http string
 
+// log every MCP message to stderr (contains patient information)
+var mcp_verbose bool
+
 // will store the path to the config file (folder containing .ror/config)
 var input_dir string
 
@@ -147,7 +150,19 @@ var footer *tview.TextView
 var globalHeight int
 var globalWidth int
 
+// mcpMode is set while ror runs as an MCP server. In that mode a fatal error
+// must not terminate the process (it would kill the client session), instead
+// exitGracefully panics with an mcpFatalError that the MCP middleware recovers.
+var mcpMode bool
+
+type mcpFatalError struct{ err error }
+
+func (e mcpFatalError) Error() string { return e.err.Error() }
+
 func exitGracefully(err error) {
+	if mcpMode {
+		panic(mcpFatalError{err})
+	}
 	fmt.Fprintf(os.Stderr, "error: %v\n", err)
 	os.Exit(1)
 }
@@ -192,6 +207,19 @@ type Config struct {
 	LastDataFolder   string
 	Viewer           Viewer
 	Annotate         Annotate
+
+	// projectDir is the ror project folder this config was read from (not stored).
+	// writeConfig writes back to it, the global input_dir is only used as a fallback.
+	// This lets the MCP server work with several project folders at the same time.
+	projectDir string
+}
+
+// dir returns the project folder of this configuration.
+func (config Config) dir() string {
+	if config.projectDir != "" {
+		return config.projectDir
+	}
+	return input_dir
 }
 
 type TagAndValue struct {
@@ -270,6 +298,7 @@ func readConfig(path_string string) (Config, error) {
 	if err := gzreader.Close(); err != nil {
 		return Config{}, err
 	}
+	config.projectDir = filepath.Dir(filepath.Dir(path_string)) // <project>/.ror/config
 
 	return config, nil
 }
@@ -279,7 +308,7 @@ func (config Config) writeConfig() bool {
 	var buf bytes.Buffer
 	zw := gzip.NewWriter(&buf)
 
-	dir_path := input_dir + "/.ror/config"
+	dir_path := filepath.Join(config.dir(), ".ror", "config")
 
 	// Setting the Header fields is optional.
 	zw.Name = dir_path
@@ -1256,7 +1285,7 @@ func dataSets(config Config, previous map[string]map[string]SeriesInfo, processC
 			}
 			// every once in a while we should save the datasets - so we can break reading without lossing work
 			if counter > 0 && counter%200 == 0 {
-				dir_path := input_dir + "/.ror/config"
+				dir_path := filepath.Join(config.dir(), ".ror", "config")
 				config2, err := readConfig(dir_path)
 				if err != nil {
 					exitGracefully(errors.New("could not read config file"))
@@ -1472,7 +1501,7 @@ func dataSets(config Config, previous map[string]map[string]SeriesInfo, processC
 							for _, vv := range v {
 								numImages += vv.NumImages
 								modalities[vv.Modality] = true
-								participants[fmt.Sprintf("%s%s", vv.PatientID, vv.PatientName)] = true
+								participants[patientKey(vv.PatientID, vv.PatientName)] = true
 							}
 						}
 						numModalities := len(modalities)
@@ -2087,7 +2116,10 @@ func (ast AST) improveAST(datasets map[string]map[string]SeriesInfo, processCall
 		// fields := []string{"SeriesDescription", "StudyDescription", "NumImages", "Modality"}
 		operators := []string{"==", "contains"}
 		operatorsNumeric := []string{"<", ">"}
-		fieldIdx := rand.Intn((len(targetValues) - 0) + 0)
+		if len(targetValues) == 0 {
+			return false // nothing to build a rule from (e.g. no data loaded)
+		}
+		fieldIdx := rand.Intn(len(targetValues))
 
 		counter := 0
 		t := ""
@@ -2289,9 +2321,33 @@ func (ast AST) improveAST(datasets map[string]map[string]SeriesInfo, processCall
 	return bestRulesetEver, likelihood(bestRulesetEver)
 }
 
+// patientLabel is how a patient (participant) is shown everywhere: the PatientID,
+// followed by "-" and the PatientName if a name is set and differs from the id.
+// Example: PatientID "LIDC-IDRI-0132", PatientName "SIIM^Ravi" -> "LIDC-IDRI-0132-SIIM^Ravi".
+func patientLabel(patientID, patientName string) string {
+	switch {
+	case patientName == "" || patientName == patientID:
+		return patientID
+	case patientID == "":
+		return patientName
+	}
+	return patientID + "-" + patientName
+}
+
+// patientKey identifies a patient for counting and grouping. It treats the same
+// (PatientID, PatientName) pairs as equal as patientLabel does, but unlike the label
+// it cannot collide, e.g. ("A-B", "") and ("A", "B") are different patients.
+func patientKey(patientID, patientName string) string {
+	if patientName == patientID {
+		patientName = ""
+	}
+	return patientID + "\x00" + patientName
+}
+
 type SeriesInstanceUIDWithName struct {
 	SeriesInstanceUID string `json:"series_instance_uid" jsonschema:"DICOM tag SeriesInstanceUID for this series"`
 	StudyInstanceUID  string `json:"study_instance_uid" jsonschema:"DICOM tag StudyInstanceUID for this series"`
+	PatientID         string `json:"patient_id" jsonschema:"DICOM tag PatientID for this series"`
 	PatientName       string `json:"patient_name" jsonschema:"DICOM tag PatientName for this series"`
 	Name              string `json:"name" jsonschema:"name assigned to this series by the select statement"`
 	Order             int    `json:"job_number" jsonschema:"job number for this series for processing"`
@@ -2312,6 +2368,7 @@ func findMatchingSets(ast AST, dataInfo map[string]map[string]SeriesInfo) ([][]S
 	type IndexWithMeta struct {
 		SeriesInstanceUID string
 		StudyInstanceUID  string
+		PatientID         string
 		PatientName       string
 		idx               int // the index of the matching RulesTreeSet
 	}
@@ -2363,8 +2420,7 @@ func findMatchingSets(ast AST, dataInfo map[string]map[string]SeriesInfo) ([][]S
 						if ok, failureReason := value2.evalRulesTree(ruleset.Rs); ok {
 							// error case
 							var str string = fmt.Sprintf("Error: More than one rule matches a series. Series %s could be both \"%s\" and \"%s\". This would result in a random assignment.", SeriesInstanceUID, ast.RulesTree[matchesIdx].Name, ast.RulesTree[idx2].Name)
-							fmt.Println(str)
-							exitGracefully(fmt.Errorf("Stop here, fix the select statement\n%s\n%s", ast2Select(ast), str))
+							exitGracefully(fmt.Errorf("%s\nFix the select statement so that each series is matched by at most one rule:\n%s", str, ast2Select(ast)))
 						} else {
 							// when do we want to display the failure reason?
 							_ = failureReason
@@ -2404,11 +2460,12 @@ func findMatchingSets(ast AST, dataInfo map[string]map[string]SeriesInfo) ([][]S
 				if _, ok := seriesByStudy[StudyInstanceUID]; !ok {
 					seriesByStudy[StudyInstanceUID] = make(map[string][]IndexWithMeta)
 				}
-				PatientName := value2.PatientID + value2.PatientName
+				PatientName := patientKey(value2.PatientID, value2.PatientName) // groups series by patient
 				var one_index = IndexWithMeta{
 					SeriesInstanceUID: SeriesInstanceUID,
 					StudyInstanceUID:  StudyInstanceUID,
-					PatientName:       PatientName,
+					PatientID:         value2.PatientID,
+					PatientName:       value2.PatientName,
 					idx:               matchesIdx,
 				}
 				if _, ok := seriesByStudy[StudyInstanceUID][SeriesInstanceUID]; !ok {
@@ -2428,7 +2485,8 @@ func findMatchingSets(ast AST, dataInfo map[string]map[string]SeriesInfo) ([][]S
 				var series_instance_uid_with_name = SeriesInstanceUIDWithName{
 					SeriesInstanceUID: SeriesInstanceUID,
 					StudyInstanceUID:  StudyInstanceUID,
-					PatientName:       PatientName,
+					PatientID:         value2.PatientID,
+					PatientName:       value2.PatientName,
 					Name:              ast.Rules[matchesIdx].Name,
 					Order:             len(selectFromB),
 				}
@@ -2520,6 +2578,7 @@ func findMatchingSets(ast AST, dataInfo map[string]map[string]SeriesInfo) ([][]S
 					sss := SeriesInstanceUIDWithName{
 						SeriesInstanceUID: k,
 						StudyInstanceUID:  value[k][0].StudyInstanceUID,
+						PatientID:         value[k][0].PatientID,
 						PatientName:       value[k][0].PatientName,
 						Name:              ast.Rules[value[k][0].idx].Name,
 						Order:             len(selectFromB),
@@ -2568,6 +2627,7 @@ func findMatchingSets(ast AST, dataInfo map[string]map[string]SeriesInfo) ([][]S
 					sss := SeriesInstanceUIDWithName{
 						SeriesInstanceUID: k,
 						StudyInstanceUID:  value[k][0].StudyInstanceUID,
+						PatientID:         value[k][0].PatientID,
 						PatientName:       value[k][0].PatientName,
 						Name:              ast.Rules[value[k][0].idx].Name,
 						Order:             len(selectFromB),
@@ -3376,11 +3436,7 @@ func getDetailedStatusInfo(config Config) string {
 	var participantsMap map[string]bool = make(map[string]bool)
 	for _, element := range config.Data.DataInfo {
 		for _, element2 := range element {
-			name := element2.PatientID
-			if element2.PatientName != "" && element2.PatientName != name {
-				name = name + "-" + element2.PatientName
-			}
-			participantsMap[name] = true
+			participantsMap[patientLabel(element2.PatientID, element2.PatientName)] = true
 		}
 	}
 	var participants []string = make([]string, 0, len(participantsMap))
@@ -3398,10 +3454,7 @@ func getDetailedStatusInfo(config Config) string {
 			counter2 := 0
 			// TODO: we should sort element by SeriesNumber
 			for key2, element2 := range element {
-				name := element2.PatientID
-				if element2.PatientName != "" && element2.PatientName != name {
-					name = name + "-" + element2.PatientName
-				}
+				name := patientLabel(element2.PatientID, element2.PatientName)
 				studyDate := ""
 				for _, a := range element2.All {
 					t := tag.StudyDate
@@ -3502,10 +3555,12 @@ func isFlagPassed(name string) bool {
 	return found
 }
 
+// createTemplateFolders creates a new ror project. dir_path is the .ror folder inside the project folder.
 func createTemplateFolders(dir_path string, init_type string, author_name string, author_email string, repo_url string, project_token string) error {
+	project_dir := filepath.Dir(filepath.Clean(dir_path))
 	// we need to clone a github repo here before we can add the .ror folder
 	if init_type == "repo-url" {
-		exec.Command("git", "clone", repo_url, input_dir).Run()
+		exec.Command("git", "clone", repo_url, project_dir).Run()
 	}
 
 	// now add the .ror folder
@@ -3527,7 +3582,7 @@ func createTemplateFolders(dir_path string, init_type string, author_name string
 		SeriesFilterType: "glob",
 		ProjectType:      init_type,
 		SortDICOM:        true,
-		ProjectName:      path.Base(input_dir),
+		ProjectName:      path.Base(project_dir),
 		ProjectToken:     project_token,
 		LastDataFolder:   "",
 		Annotate:         annotate,
@@ -3544,6 +3599,7 @@ func createTemplateFolders(dir_path string, init_type string, author_name string
 	} else if init_type == "repo-url" {
 		data.CallString = "open http://127.0.0.1:8000?_={}"
 	}
+	data.projectDir = project_dir
 	if !data.writeConfig() {
 		exitGracefully(errors.New("could not write config file"))
 	}
@@ -3551,49 +3607,49 @@ func createTemplateFolders(dir_path string, init_type string, author_name string
 	//_ = ioutil.WriteFile(dir_path+"/config", file, 0600)
 
 	if init_type != "repo-url" {
-		readme_path := filepath.Join(input_dir, "README.md")
+		readme_path := filepath.Join(project_dir, "README.md")
 		createStub(readme_path, readme)
 	}
 
 	if data.ProjectType == "python" || data.ProjectType == "notebook" { // plain python
-		stub_path := filepath.Join(input_dir, "stub.py")
+		stub_path := filepath.Join(project_dir, "stub.py")
 		createStub(stub_path, stub_py)
-		entrypoint_path := filepath.Join(input_dir, "entrypoint.sh")
+		entrypoint_path := filepath.Join(project_dir, "entrypoint.sh")
 		createStub(entrypoint_path, entrypoint)
-		select_statement_path := filepath.Join(input_dir, "select.statement")
+		select_statement_path := filepath.Join(project_dir, "select.statement")
 		createStub(select_statement_path, select_statement)
 	}
 	if data.ProjectType == "notebook" {
-		stubipynb_path := filepath.Join(input_dir, "stub.ipynb")
+		stubipynb_path := filepath.Join(project_dir, "stub.ipynb")
 		createStub(stubipynb_path, stub_ipynb)
 	}
 	if data.ProjectType == "webapp" {
-		webapp_index_path := filepath.Join(input_dir, "index.html")
+		webapp_index_path := filepath.Join(project_dir, "index.html")
 		createStub(webapp_index_path, webapp_index)
 
-		webapp_all_path := filepath.Join(input_dir, "js", "all.js")
+		webapp_all_path := filepath.Join(project_dir, "js", "all.js")
 		createStub(webapp_all_path, webapp_js_all)
 
-		webapp_js_bootstrap_path := filepath.Join(input_dir, "js", "bootstrap.min.js")
+		webapp_js_bootstrap_path := filepath.Join(project_dir, "js", "bootstrap.min.js")
 		createStub(webapp_js_bootstrap_path, webapp_js_boostrap)
 
-		webapp_js_colorbrewer_path := filepath.Join(input_dir, "js", "colorbrewer.js")
+		webapp_js_colorbrewer_path := filepath.Join(project_dir, "js", "colorbrewer.js")
 		createStub(webapp_js_colorbrewer_path, webapp_js_colorbrewer)
 
-		webapp_js_jquery_path := filepath.Join(input_dir, "js", "jquery-3.2.1.min.js")
+		webapp_js_jquery_path := filepath.Join(project_dir, "js", "jquery-3.2.1.min.js")
 		createStub(webapp_js_jquery_path, webapp_js_jquery)
 
-		webapp_js_popper_path := filepath.Join(input_dir, "js", "popper.min.js")
+		webapp_js_popper_path := filepath.Join(project_dir, "js", "popper.min.js")
 		createStub(webapp_js_popper_path, webapp_js_popper)
 
-		webapp_css_style_path := filepath.Join(input_dir, "css", "style.css")
+		webapp_css_style_path := filepath.Join(project_dir, "css", "style.css")
 		createStub(webapp_css_style_path, webapp_css_style)
 
-		webapp_css_bootstrap_path := filepath.Join(input_dir, "css", "bootstrap.min.css")
+		webapp_css_bootstrap_path := filepath.Join(project_dir, "css", "bootstrap.min.css")
 		createStub(webapp_css_bootstrap_path, webapp_css_bootstrap)
 	}
 	if data.ProjectType == "bash" {
-		stub_path2 := input_dir + "/stub.sh"
+		stub_path2 := project_dir + "/stub.sh"
 		if _, err := os.Stat(stub_path2); !os.IsNotExist(err) {
 			fmt.Println("This directory already contains a stub.sh, don't overwrite. Skip writing...")
 		} else {
@@ -3610,20 +3666,20 @@ func createTemplateFolders(dir_path string, init_type string, author_name string
 		}
 	}
 	// virtualization environment
-	virt_path := input_dir + "/.ror/virt"
+	virt_path := project_dir + "/.ror/virt"
 	if err := os.Mkdir(virt_path, 0755); os.IsExist(err) {
 		exitGracefully(errors.New("directory exist already"))
 	}
 	// classification rules so we can overwrite what ror does on its own
-	classify_dicom_path2 := input_dir + "/.ror/classifyDICOM.json"
+	classify_dicom_path2 := project_dir + "/.ror/classifyDICOM.json"
 	createStub(classify_dicom_path2, classifyRules)
 
 	// example ontology
-	ontology_path := input_dir + "/.ror/ontologies"
+	ontology_path := project_dir + "/.ror/ontologies"
 	if err := os.Mkdir(ontology_path, 0755); os.IsExist(err) {
 		exitGracefully(errors.New("directory exist already"))
 	}
-	ontology_path = input_dir + "/.ror/ontologies/body_parts_DICOM.json"
+	ontology_path = project_dir + "/.ror/ontologies/body_parts_DICOM.json"
 	createStub(ontology_path, ontology_body_parts_dicom)
 
 	if data.ProjectType == "python" || data.ProjectType == "notebook" {
@@ -3673,6 +3729,7 @@ func main() {
 	mcpCommand := flag.NewFlagSet("mcp", flag.ContinueOnError)
 
 	mcpCommand.StringVar(&mcp_http, "http", "", "if set, use streamable HTTP at this address, instead of stdin/stdout")
+	mcpCommand.BoolVar(&mcp_verbose, "verbose", false, "log all MCP messages to stderr (includes patient information from DICOM headers)")
 	mcpCommand.StringVar(&input_dir, "working_directory", ".", defaultInputDir)
 
 	initCommand.StringVar(&input_dir, "input_dir", ".", defaultInputDir)
@@ -4681,10 +4738,15 @@ func main() {
 						if len(PatientName_find) == 2 {
 							PatientName = PatientName_find[1]
 						}
+						var PatientID string
+						if m := regexp.MustCompile("PatientID: (?P<PatientID>[^,]+)").FindStringSubmatch(value); len(m) == 2 {
+							PatientID = m[1]
+						}
 						var ssss []SeriesInstanceUIDWithName
 						sss := SeriesInstanceUIDWithName{
 							SeriesInstanceUID: key,
 							StudyInstanceUID:  StudyInstanceUID,
+							PatientID:         PatientID,
 							PatientName:       PatientName,
 							Name:              "no-name",
 						}

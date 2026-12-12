@@ -10,16 +10,22 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -30,15 +36,139 @@ import (
 // 1. Define an empty struct for tools with no parameters
 type NoInput struct{}
 
+// mcpToolMu serializes tool calls. The go-sdk dispatches requests concurrently but the
+// SELECT parser (yyParse) keeps its state in package globals (ast, errorOnParse,
+// errorMessages) and tools read/modify the shared .ror/config file.
+// project_add_data is excluded because importing can take minutes and does not use
+// the parser; it only writes the config at the very end.
+var mcpToolMu sync.Mutex
+
+// mcpSafetyMiddleware serializes tool calls and turns panics (including the ones raised
+// by exitGracefully in mcpMode) into error results so that a single failing call
+// does not terminate the server and with it the client session.
+func mcpSafetyMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (result mcp.Result, err error) {
+		toolName := ""
+		if ctr, ok := req.(*mcp.CallToolRequest); ok && ctr.Params != nil {
+			toolName = ctr.Params.Name
+		}
+		if method == "tools/call" && toolName != "project_add_data" {
+			mcpToolMu.Lock()
+			defer mcpToolMu.Unlock()
+		}
+		defer func() {
+			r := recover()
+			if r == nil {
+				return
+			}
+			var msg string
+			if fe, ok := r.(mcpFatalError); ok {
+				msg = fe.Error()
+				log.Printf("error in %s %s: %s", method, toolName, msg)
+			} else {
+				msg = fmt.Sprintf("internal error: %v", r)
+				log.Printf("recovered panic in %s %s: %v\n%s", method, toolName, r, debug.Stack())
+			}
+			if method == "tools/call" {
+				result = &mcp.CallToolResult{
+					IsError: true,
+					Content: []mcp.Content{&mcp.TextContent{Text: msg}},
+				}
+				err = nil
+				return
+			}
+			result, err = nil, errors.New(msg)
+		}()
+		return next(ctx, method, req)
+	}
+}
+
+// notifyProgress sends a progress notification if the client asked for progress
+// (provided a progress token). Failures are logged to stderr, never to stdout.
+func notifyProgress(ctx context.Context, req *mcp.CallToolRequest, progress, total float64, message string) {
+	token := req.Params.GetProgressToken()
+	if token == nil {
+		return
+	}
+	if err := req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{
+		ProgressToken: token,
+		Progress:      progress,
+		Total:         total,
+		Message:       message,
+	}); err != nil {
+		log.Printf("could not send progress notification: %v", err)
+	}
+}
+
+func boolPtr(b bool) *bool { return &b }
+
+// Tool annotations let clients decide which tools are safe to run without asking the user.
+var (
+	annReadOnly    = &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: boolPtr(false)}
+	annWrite       = &mcp.ToolAnnotations{DestructiveHint: boolPtr(false), IdempotentHint: true, OpenWorldHint: boolPtr(false)}
+	annOverwrite   = &mcp.ToolAnnotations{DestructiveHint: boolPtr(true), IdempotentHint: true, OpenWorldHint: boolPtr(false)}
+	toolAnnotation = map[string]*mcp.ToolAnnotations{
+		"roots_list":                   annReadOnly,
+		"server_status":                annReadOnly,
+		"get_patients_info":            annReadOnly,
+		"get_study_info":               annReadOnly,
+		"get_series_info":              annReadOnly,
+		"get_series_tags":              annReadOnly,
+		"get_current_select_statement": annReadOnly,
+		"validate_select_statement":    annReadOnly,
+		"suggest_select_statement":     {ReadOnlyHint: true, OpenWorldHint: boolPtr(false)}, // randomized search
+		"project_init":                 annWrite,
+		"project_add_data":             annWrite,
+		"project_clear_data":           annOverwrite,
+		"set_new_select_statement":     annOverwrite,
+	}
+)
+
 func startMCP(useHttp string, rootFolder string) {
+	// fatal errors in shared code must not call os.Exit while we serve clients
+	mcpMode = true
+	log.SetOutput(os.Stderr)
 	// if the useHttp string is empty use stdin/stdout
 	if useHttp == "" {
 		log.Println("Starting MCP server using stdin/stdout")
 	}
 
+	// configure the directory that the server works in (default is the current directory)
+	if rootFolder == "" {
+		rootFolder = "."
+	}
+	if abs, err := filepath.Abs(rootFolder); err == nil {
+		rootFolder = abs
+	}
+	input_dir = rootFolder
+	log.Printf("Working directory: %s", input_dir)
+
+	server := newMCPServer()
+
+	// Serve over stdio, or streamable HTTP if -http is set.
+	serveMCP(server, useHttp)
+}
+
+// newMCPServer creates the ror MCP server with all tools, prompts and resources.
+// The working directory (input_dir) has to be set before.
+func newMCPServer() *mcp.Server {
 	opts := &mcp.ServerOptions{
-		Instructions:      "ROR server for MCP protocol clients. Supports protocol versions 2024-11-05 through 2026-07-28. The actual protocol version used is negotiated with each client based on mutual support.",
+		Instructions: "ror manages research PACS workflow projects. Each project is a folder with a .ror sub-folder. All tools work on the current project folder of this connection, which starts as " + input_dir + ". Several connections can work on different folders at the same time.\n" +
+			"Typical workflow:\n" +
+			"  1. project_init with the path of the project folder. It creates the project if needed and makes it the current project of this connection (also use it to switch to an existing project).\n" +
+			"  2. project_add_data with a folder of DICOM files. Importing can take minutes, the tool reports progress.\n" +
+			"  3. Explore the data with server_status, get_patients_info, get_study_info, get_series_info and get_series_tags.\n" +
+			"  4. Design a select statement that picks the DICOM series or studies to process: suggest_select_statement proposes one, validate_select_statement tests one without saving it. The syntax is described in the resource embedded:select-grammar.\n" +
+			"  5. Save the final statement with set_new_select_statement.\n" +
+			"DICOM tag names and numbers can be looked up with the resource templates embedded:tag/{group}/{element} and embedded:tagname/{name}.",
 		CompletionHandler: complete, // support completions by setting this handler
+		InitializedHandler: func(ctx context.Context, req *mcp.InitializedRequest) {
+			// forget the project folder of a connection when it closes
+			go func() {
+				req.Session.Wait()
+				sessionDirs.Delete(req.Session)
+			}()
+		},
 		Capabilities: &mcp.ServerCapabilities{
 			Tools:     &mcp.ToolCapabilities{ListChanged: true},
 			Prompts:   &mcp.PromptCapabilities{ListChanged: true},
@@ -53,59 +183,12 @@ func startMCP(useHttp string, rootFolder string) {
 		Version:     version,
 		WebsiteURL:  "https://github.com/mmiv-center/Research-Information-System/tree/master/components/Workflow-Image-AI",
 	}, opts)
+	server.AddReceivingMiddleware(mcpSafetyMiddleware)
 
-	// configure the root directory that the server can access
-	if rootFolder != "" {
-		input_dir = rootFolder
-		// make sure the rootFolder is an absolute path
-		/*	absRoot, err := makeAbsolutePath(rootFolder)
-			if err != nil {
-				log.Fatalf("Could not make root folder absolute: %v", err)
-			}
-			rootFolder = absRoot
-			server.Roots = append(server.Roots, mcp.Root{URI: "file://" + rootFolder, Name: "RootFolder"})
-			input_dir = rootFolder
-			log.Printf("Setting the MCP root folder to %s", rootFolder) */
-	} else {
-		log.Printf("No root folder specified, please set one up using the MCP Inspector or other client (see --working_directory).")
-	}
-
-	// Add tools that exercise different features of the protocol.
-	//mcp.AddTool(server, &mcp.Tool{Name: "greet", Description: "say hi"}, contentTool)
-	//mcp.AddTool(server, &mcp.Tool{Name: "greet (structured)"}, structuredTool) // returns structured output
-	/*
-		mcp.AddTool(server, &mcp.Tool{
-		Name: "ror/info",
-		Description: "ROR (helm) is a program that provides a set of workflow tools for research PACS." +
-			" There are tools for creating a project, adding data, and clearing out currently loaded data."}, rorTool) // returns structured output
-	*/
-	//mcp.AddTool(server, &mcp.Tool{Name: "ping"}, pingingTool)                                                                                                                                                   // performs a ping
-	//mcp.AddTool(server, &mcp.Tool{Name: "log"}, loggingTool)                                                                                                                                                    // performs a log
-	//mcp.AddTool(server, &mcp.Tool{Name: "sample"}, samplingTool)                                                                                                                                                // performs sampling
-	//mcp.AddTool(server, &mcp.Tool{Name: "elicit"}, elicitingTool)                                                                                                                                               // performs elicitation
-	/*mcp.AddTool(server, &mcp.Tool{
-		Name:        "roots",
-		Description: "Manage the ror roots. Use roots/list to see the currently configured roots.",
-		OutputSchema: &jsonschema.Schema{
-			Type: "object",
-			Properties: map[string]*jsonschema.Schema{
-				"roots": {
-					Type: "array",
-					Items: &jsonschema.Schema{
-						Type: "object",
-						Properties: map[string]*jsonschema.Schema{
-							"name": {Type: "string"},
-							"uri":  {Type: "string"},
-						},
-					},
-				},
-			},
-		},
-	}, rootsTool) // does everything with the ror folder?                                                                                                                                                                // lists roots
-	*/
 	mcp.AddTool[NoInput, *argsListTool](server, &mcp.Tool{
 		Name:        "roots_list",
-		Description: "List the currently configured roots.",
+		Annotations: toolAnnotation["roots_list"],
+		Description: "Show the current project folder of this connection (set with project_init).",
 		OutputSchema: &jsonschema.Schema{
 			Type: "object",
 			Properties: map[string]*jsonschema.Schema{
@@ -125,17 +208,18 @@ func startMCP(useHttp string, rootFolder string) {
 
 	mcp.AddTool[*argsProjectInit, *result](server, &mcp.Tool{
 		Name:        "project_init",
-		Description: "Create a ror project folder. In a later step add data and trigger workflows for matching DICOM series or studies.",
+		Annotations: toolAnnotation["project_init"],
+		Description: "Create a ror project in a folder, or switch to an existing ror project. The folder becomes the current project of this connection, all other tools work on it. The folder is created if it does not exist. Existing files are never overwritten. In a later step add data and trigger workflows for matching DICOM series or studies.",
 		InputSchema: &jsonschema.Schema{
 			Type: "object",
 			Properties: map[string]*jsonschema.Schema{
 				"path": {
 					Type:        "string",
-					Description: "the directory path for the new project",
+					Description: "the project folder (absolute path, or relative to the server's default working directory)",
 				},
 				"type": {
 					Type:        "string",
-					Description: "project type: python, notebook, bash, webapp, or repo-url",
+					Description: "project type: python, notebook, bash, webapp, or repo-url. Only used if a new project is created",
 					Enum:        []any{"python", "notebook", "bash", "webapp", "repo-url"},
 				},
 			},
@@ -145,9 +229,10 @@ func startMCP(useHttp string, rootFolder string) {
 
 	mcp.AddTool[any, *serverStatus](server, &mcp.Tool{
 		Name:        "server_status",
+		Annotations: toolAnnotation["server_status"],
 		Description: "Check server health and loaded data summary.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, *serverStatus, error) {
-		_, config, err := loadProject(ctx, req.Session)
+		_, config, err := openProject(req.Session, false)
 		if err != nil {
 			return nil, &serverStatus{Status: "error", Message: err.Error()}, nil
 		}
@@ -169,6 +254,7 @@ func startMCP(useHttp string, rootFolder string) {
 
 	mcp.AddTool[*argsConfirm, *resultDataCache](server, &mcp.Tool{
 		Name:        "project_clear_data",
+		Annotations: toolAnnotation["project_clear_data"],
 		Description: "Delete all imported data references from the current ror project.",
 		InputSchema: &jsonschema.Schema{
 			Type: "object",
@@ -180,7 +266,8 @@ func startMCP(useHttp string, rootFolder string) {
 	}, clearOutDataCacheTool) // returns structured output
 
 	mcp.AddTool[*argsPath, *resultDataCache](server, &mcp.Tool{
-		Name: "project_add_data",
+		Name:        "project_add_data",
+		Annotations: toolAnnotation["project_add_data"],
 		Description: "Add a new data folder with DICOM series, studies and patients. Adding data will require ror to parse the whole directory which takes some time. " +
 			"Wait for this operation to finish before querying the resources again.",
 		InputSchema: &jsonschema.Schema{
@@ -192,19 +279,19 @@ func startMCP(useHttp string, rootFolder string) {
 		},
 	}, addDataCacheTool) // returns structured output
 
-	/*mcp.AddTool(server, &mcp.Tool{
-		Name:        "data/list",
-		Description: "Get detailed information on the currently loaded data.",
-	}, dataInfoTool)*/
-
 	mcp.AddTool[any, *resultPatients](server, &mcp.Tool{
-		Name: "get_patients_info",
+		Name:        "get_patients_info",
+		Annotations: toolAnnotation["get_patients_info"],
 		Description: "Get detailed information about the list of patients or, in the context of a research study the list of participants.\n" +
-			"\nReturns an object with a 'patients' property containing an array of patient identifiers.",
+			"\nReturns an object with a 'patients' property containing an array of patient labels. A label is the PatientID, followed by '-' and the PatientName if the name is set and differs from the id (e.g. 'LIDC-IDRI-0132-SIIM^Ravi'). get_study_info filters by the same label.",
 		OutputSchema: &jsonschema.Schema{
 			Type: "object",
 			Properties: map[string]*jsonschema.Schema{
-				"message": {Type: "string"},
+				"message":             {Type: "string"},
+				"total_records_found": {Type: "integer", Description: "number of series in all pages"},
+				"returned":            {Type: "integer", Description: "number of series in this page"},
+				"next_cursor":         {Type: "string", Description: "pass as cursor to get the next page, missing on the last page"},
+				"not_found":           {Type: "array", Items: &jsonschema.Schema{Type: "string"}, Description: "requested SeriesInstanceUIDs that are not in the loaded data"},
 				"patients": {
 					Type:  "array",
 					Items: &jsonschema.Schema{Type: "string"},
@@ -213,10 +300,11 @@ func startMCP(useHttp string, rootFolder string) {
 		},
 	}, dataListPatients)
 	mcp.AddTool[*args, *resultStudies](server, &mcp.Tool{
-		Name: "get_study_info",
+		Name:        "get_study_info",
+		Annotations: toolAnnotation["get_study_info"],
 		Description: "Get detailed information about the list of studies for a given patient or participant.\n" +
 			"\nParameters:\n" +
-			"- Name: The patient or participant name to query. If the value is an empty string studies for all are returned.\n" +
+			"- name: optional, a patient label from get_patients_info or a part of it (matches PatientID and PatientName). If empty or left out, studies for all patients are returned.\n" +
 			"\nReturns an object with 'studies' property containing a map of study IDs to study information.",
 		OutputSchema: &jsonschema.Schema{
 			Type: "object",
@@ -238,11 +326,14 @@ func startMCP(useHttp string, rootFolder string) {
 		},
 	}, dataListStudies)
 	mcp.AddTool[*argsSeries, *resultSeriesInfo](server, &mcp.Tool{
-		Name: "get_series_info",
+		Name:        "get_series_info",
+		Annotations: toolAnnotation["get_series_info"],
 		Description: "Get detailed information about the list of image series.\n" +
 			"\nParameters:\n" +
-			"- StudyInstanceUIDs: List of StudyInstanceUID values to query. If empty, returns series for all studies.\n" +
-			"\nReturns an array of series with properties such as PatientID, PatientName, StudyDate, SeriesDescription, Modality and number of images.",
+			"- study_instance_uids: List of StudyInstanceUID values to query. If empty, returns series for all studies.\n" +
+			"- limit, cursor: the result is paged (100 series per page by default). If next_cursor is set call again with cursor=next_cursor for more.\n" +
+			"\nReturns an array of series with properties such as PatientID, PatientName, StudyDate, SeriesNumber, SeriesDescription, Modality and number of images. " +
+			"The series are sorted by patient, then the studies of a patient by date and time, then the series of a study by SeriesNumber.",
 		InputSchema: &jsonschema.Schema{
 			Type: "object",
 			Properties: map[string]*jsonschema.Schema{
@@ -251,24 +342,39 @@ func startMCP(useHttp string, rootFolder string) {
 					Items:       &jsonschema.Schema{Type: "string"},
 					Description: "List of study instance UIDs to get series for. If empty, returns series for all studies.",
 				},
+				"limit": {
+					Type:        "integer",
+					Description: "maximum number of series to return in this page (default 100, at most 1000)",
+					Minimum:     jsonschema.Ptr(1.0),
+				},
+				"cursor": {
+					Type:        "string",
+					Description: "next_cursor of the previous response to get the next page. Leave out for the first page.",
+				},
 			},
 		},
 		OutputSchema: &jsonschema.Schema{
 			Type: "object",
 			Properties: map[string]*jsonschema.Schema{
-				"message": {Type: "string"},
+				"message":             {Type: "string"},
+				"total_records_found": {Type: "integer", Description: "number of series in all pages"},
+				"returned":            {Type: "integer", Description: "number of series in this page"},
+				"next_cursor":         {Type: "string", Description: "pass as cursor to get the next page, missing on the last page"},
 				"series": {
-					Type: "object",
-					AdditionalProperties: &jsonschema.Schema{
+					Type:        "array",
+					Description: "series sorted by patient, study date and time, study and SeriesNumber",
+					Items: &jsonschema.Schema{
 						Type: "object",
 						Properties: map[string]*jsonschema.Schema{
-							"patient_id":         {Type: "string"},
-							"patient_name":       {Type: "string"},
-							"study_date":         {Type: "string"},
-							"series_description": {Type: "string"},
-							"modality":           {Type: "string"},
-							"number_of_images":   {Type: "integer"},
-							"study_instance_uid": {Type: "string"},
+							"patient_id":          {Type: "string"},
+							"patient_name":        {Type: "string"},
+							"study_date":          {Type: "string"},
+							"study_instance_uid":  {Type: "string"},
+							"series_number":       {Type: "integer"},
+							"series_description":  {Type: "string"},
+							"modality":            {Type: "string"},
+							"number_of_images":    {Type: "integer"},
+							"series_instance_uid": {Type: "string"},
 						},
 					},
 				},
@@ -277,7 +383,8 @@ func startMCP(useHttp string, rootFolder string) {
 	}, dataListSeries)
 	mcp.AddTool[*argsTagsList, *resultTagsBySeriesUID](server, &mcp.Tool{
 		Name:        "get_series_tags",
-		Description: "Get a list of tags for DICOM series. Accepts a list of series instance UIDs and returns tags grouped by series UID.",
+		Annotations: toolAnnotation["get_series_tags"],
+		Description: "Get a list of tags for DICOM series. Accepts a list of series instance UIDs and returns tags grouped by series UID. The result is paged (10 series per page by default, each series has about 100 tags with subset 'all'). If next_cursor is set call again with cursor=next_cursor for more. Use subset to reduce the size.",
 		InputSchema: &jsonschema.Schema{
 			Type: "object",
 			Properties: map[string]*jsonschema.Schema{
@@ -291,6 +398,15 @@ func startMCP(useHttp string, rootFolder string) {
 					Description: "Subset of tags to return: 'all', 'patient level', 'study level', 'scanner', or 'scan parameter'",
 					Enum:        []interface{}{"all", "patient level", "study level", "scanner", "scan parameter"},
 					Default:     json.RawMessage(`"all"`),
+				},
+				"limit": {
+					Type:        "integer",
+					Description: "maximum number of series to return in this page (default 10, at most 50)",
+					Minimum:     jsonschema.Ptr(1.0),
+				},
+				"cursor": {
+					Type:        "string",
+					Description: "next_cursor of the previous response to get the next page. Leave out for the first page.",
 				},
 			},
 			Required: []string{"series_instance_uids"},
@@ -313,7 +429,8 @@ func startMCP(useHttp string, rootFolder string) {
 										"group":   {Type: "string"},
 										"element": {Type: "string"},
 										"value":   {Type: "string"},
-										"vr":      {Type: "string"},
+										"name":    {Type: "string", Description: "DICOM keyword of the tag, empty for private tags"},
+										"vr":      {Type: "string", Description: "kind of value as detected by ror (categorical, numeric, uid, ...), not the DICOM VR"},
 									},
 								},
 							},
@@ -324,10 +441,9 @@ func startMCP(useHttp string, rootFolder string) {
 		},
 	}, dataListTags)
 
-	//mcp.AddTool(server, &mcp.Tool{Name: "change/root", Description: "Change to a new ror folder."}, changeRootTool)                                                                                                                                                   // returns structured output
-
 	mcp.AddTool[any, *argsSelect](server, &mcp.Tool{
 		Name:        "get_current_select_statement",
+		Annotations: toolAnnotation["get_current_select_statement"],
 		Description: "Get the current select statement used to filter the DICOM studies and series.",
 		OutputSchema: &jsonschema.Schema{
 			Type: "object",
@@ -337,30 +453,6 @@ func startMCP(useHttp string, rootFolder string) {
 					Type:        "string",
 					Description: "The current select statement as a string.",
 				},
-				/*				{
-								Type: "object",
-								Properties: map[string]*jsonschema.Schema{
-									"Output_level": {Type: "string"},
-									"Select_level": {Type: "string"},
-									"RulesTree": {
-										Type: "array",
-										Items: &jsonschema.Schema{
-											Type: "object",
-											Properties: map[string]*jsonschema.Schema{
-												"Name": {Type: "string"},
-												"Rs": {
-													Type: "object",
-													Properties: map[string]*jsonschema.Schema{
-														"Leaf1":    {Type: "string"},
-														"Operator": {Type: "string"},
-														"Leaf2":    {Type: "string"},
-													},
-												},
-											},
-										},
-									},
-								},
-							}, */
 				"match_count": {
 					Type:        "integer",
 					Description: "The number of matching jobs for the current select statement.",
@@ -402,6 +494,7 @@ func startMCP(useHttp string, rootFolder string) {
 	}, showSelectTool) // support completions
 	mcp.AddTool[*setSelectMessage, *argsSelect](server, &mcp.Tool{
 		Name:        "set_new_select_statement",
+		Annotations: toolAnnotation["set_new_select_statement"],
 		Description: "Set a new select statement.",
 		OutputSchema: &jsonschema.Schema{
 			Type: "object",
@@ -472,11 +565,13 @@ func startMCP(useHttp string, rootFolder string) {
 					},
 				},
 			},
+			Required: []string{"select"},
 		},
 	}, setSelectTool) // support completions
 
 	mcp.AddTool[*setSelectMessage, *argsSelect](server, &mcp.Tool{
 		Name:        "validate_select_statement",
+		Annotations: toolAnnotation["validate_select_statement"],
 		Description: "Validate a SELECT statement syntax without executing it. Returns detailed error messages and suggestions.",
 		InputSchema: &jsonschema.Schema{
 			Type: "object",
@@ -489,6 +584,7 @@ func startMCP(useHttp string, rootFolder string) {
 
 	mcp.AddTool[NoInput, *argsSelect](server, &mcp.Tool{
 		Name:        "suggest_select_statement",
+		Annotations: toolAnnotation["suggest_select_statement"],
 		Description: "Suggest a SELECT statement for the currently loaded data.",
 		OutputSchema: &jsonschema.Schema{
 			Type: "object",
@@ -536,9 +632,6 @@ func startMCP(useHttp string, rootFolder string) {
 			},
 		},
 	}, suggestSelectStatementTool)
-
-	// Add a basic prompt.
-	//server.AddPrompt(&mcp.Prompt{Name: "greet"}, prompt)
 
 	server.AddPrompt(&mcp.Prompt{Name: "ror_process_data",
 		Description: "Workflow to create a new ROR project from a folder with DICOM images.",
@@ -644,17 +737,17 @@ func startMCP(useHttp string, rootFolder string) {
 		MIMEType: "text/plain",
 		URI:      "embedded:numparticipants",
 	}, embeddedResource)
-	server.AddResource(&mcp.Resource{
+	server.AddResourceTemplate(&mcp.ResourceTemplate{
 		Name:        "tag",
-		Description: "Get DICOM tag name from tag group/element",
+		Description: "Get the DICOM tag name for a tag group and element given as 4 hex digits each. Example: embedded:tag/0008/0020 returns StudyDate",
 		MIMEType:    "text/plain",
-		URI:         "embedded:tag",
+		URITemplate: "embedded:tag/{group}/{element}",
 	}, embeddedResource)
-	server.AddResource(&mcp.Resource{
+	server.AddResourceTemplate(&mcp.ResourceTemplate{
 		Name:        "tagname",
-		Description: "Get DICOM tag group/element from tag name",
+		Description: "Get the DICOM tag group,element (hex) for a DICOM tag keyword. Example: embedded:tagname/StudyDate returns 0008,0020",
 		MIMEType:    "text/plain",
-		URI:         "embedded:tagname",
+		URITemplate: "embedded:tagname/{name}",
 	}, embeddedResource)
 	server.AddResource(&mcp.Resource{
 		Name:        "select-grammar",
@@ -663,15 +756,34 @@ func startMCP(useHttp string, rootFolder string) {
 		URI:         "embedded:select-grammar",
 	}, embeddedResource)
 
-	// Serve over stdio, or streamable HTTP if -http is set.
+	return server
+}
+
+func serveMCP(server *mcp.Server, useHttp string) {
 	if useHttp != "" {
 		handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
 			return server
-		}, nil)
+		}, &mcp.StreamableHTTPOptions{
+			// reject cross-origin browser requests (a web page cannot drive this server)
+			CrossOriginProtection: http.NewCrossOriginProtection(),
+		})
+		if host, _, err := net.SplitHostPort(useHttp); err != nil || (host != "127.0.0.1" && host != "localhost" && host != "::1") {
+			log.Printf("Warning: the MCP HTTP endpoint %s has no authentication. Anyone who can reach it can read the DICOM metadata in %s. Prefer 127.0.0.1:<port>.", useHttp, input_dir)
+		}
 		log.Printf("MCP handler listening at %s", useHttp)
-		http.ListenAndServe(useHttp, handler)
+		if err := http.ListenAndServe(useHttp, handler); err != nil {
+			log.Fatalf("MCP HTTP server failed: %v", err)
+		}
 	} else {
-		t := &mcp.LoggingTransport{Transport: &mcp.StdioTransport{}, Writer: os.Stderr}
+		// stdout carries the JSON-RPC stream. Keep the real stdout for the transport and
+		// point os.Stdout at stderr so that any fmt.Print* in shared code cannot corrupt it.
+		realStdout := os.Stdout
+		os.Stdout = os.Stderr
+		var t mcp.Transport = &mcp.IOTransport{Reader: os.Stdin, Writer: realStdout}
+		if mcp_verbose {
+			// logs every message, this includes patient information from the DICOM headers
+			t = &mcp.LoggingTransport{Transport: t, Writer: os.Stderr}
+		}
 		if err := server.Run(context.Background(), t); err != nil {
 			log.Printf("Server failed: %v", err)
 		}
@@ -679,124 +791,122 @@ func startMCP(useHttp string, rootFolder string) {
 
 }
 
-func loadProject(ctx context.Context, session *mcp.ServerSession) (string, Config, error) {
-	var input_dir string
-	if v, err := getInputDir(ctx, session); err != nil {
+// errNoData is returned by tools that need imported DICOM data.
+var errNoData = errors.New("no DICOM data is loaded in this ror project yet. Add a folder with DICOM files using the project_add_data tool first")
+
+// openProject returns the working directory and its ror configuration. Errors are
+// phrased so that they can be returned to the MCP client as they are.
+// If needData is true it is an error if no DICOM data has been imported yet.
+func openProject(session *mcp.ServerSession, needData bool) (string, Config, error) {
+	dir, err := getInputDir(nil, session)
+	if err != nil {
 		return "", Config{}, err
-	} else {
-		input_dir = v
 	}
-	dir_path := input_dir + "/.ror/config"
+	dir_path := filepath.Join(dir, ".ror", "config")
 	if _, err := os.Stat(dir_path); os.IsNotExist(err) {
-		return "", Config{}, fmt.Errorf("error folder %s is not yet a ror project folder, use init/create to create the project", input_dir)
+		return "", Config{}, fmt.Errorf("the working directory %s is not a ror project yet (no .ror/config). Use project_init with this path to create the project, or with the path of an existing ror project folder to switch to it", dir)
 	}
 	config, err := readConfig(dir_path)
 	if err != nil {
-		return "", Config{}, fmt.Errorf("could not read config from %s, error: \"%w\", use init/create before importing data", dir_path, err)
+		return "", Config{}, fmt.Errorf("could not read the ror configuration %s: %v. Make sure that the current user can read the .ror folder", dir_path, err)
 	}
-	return input_dir, config, nil
+	if needData && len(config.Data.DataInfo) == 0 {
+		return "", Config{}, errNoData
+	}
+	return dir, config, nil
+}
+
+// errWriteConfig is returned if the .ror/config file could not be updated.
+var errWriteConfig = errors.New("could not write the ror configuration (.ror/config). Check that the current user has write permission for the .ror folder of the working directory")
+
+// promptArgs returns the requested prompt arguments and fails if one is missing.
+func promptArgs(req *mcp.GetPromptRequest, names ...string) ([]string, error) {
+	values := make([]string, len(names))
+	for i, name := range names {
+		values[i] = strings.TrimSpace(req.Params.Arguments[name])
+		if values[i] == "" {
+			return nil, fmt.Errorf("prompt %s needs a value for the argument %q", req.Params.Name, name)
+		}
+	}
+	return values, nil
+}
+
+func userPrompt(description, text string) *mcp.GetPromptResult {
+	return &mcp.GetPromptResult{
+		Description: description,
+		Messages:    []*mcp.PromptMessage{{Role: "user", Content: &mcp.TextContent{Text: text}}},
+	}
 }
 
 // needs folder with data and a folder location to work in
 func createNewRORDatabase(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
-	return &mcp.GetPromptResult{
-		Description: "Workflow to create a new ROR working directory and add DICOM image data",
-		Messages: []*mcp.PromptMessage{
-			{
-				Role: "user",
-				Content: &mcp.TextContent{Text: "Create a new ROR database from DICOM images in directory '" +
-					req.Params.Arguments["directory"] + "' and store it in work folder '" + req.Params.Arguments["work_folder"] +
-					"'.\n\nStep by step instructions are: \n\n" +
-					"  1. Initialize a new ROR project in the work folder with\n" +
-					"     'ror init " + req.Params.Arguments["work_folder"] + "'.\n\n" +
-					"  2. Add the DICOM data from the directory with\n" +
-					"     'ror config --data " + req.Params.Arguments["directory"] + " --temp_directory " + req.Params.Arguments["directory"] + "'."},
-			},
-		},
-	}, nil
+	a, err := promptArgs(req, "directory", "work_folder")
+	if err != nil {
+		return nil, err
+	}
+	directory, work := a[0], a[1]
+	return userPrompt("Workflow to create a new ROR working directory and add DICOM image data",
+		"Create a new ror project in the work folder '"+work+"' and import the DICOM images from '"+directory+"'.\n\n"+
+			"Step by step instructions are:\n\n"+
+			"  1. Call the tool project_init with path '"+work+"'. If a new project is created ask the user which project type to use (python, notebook, bash or webapp), use python if they have no preference.\n\n"+
+			"  2. Check with server_status if the project already contains data. Only continue if it is empty or the user agrees to add more data.\n\n"+
+			"  3. Call the tool project_add_data with path '"+directory+"'. Importing can take several minutes for large folders.\n\n"+
+			"  4. Call server_status and report the number of studies and series that were imported."), nil
 }
 
 func analyzeDICOMData(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
-	return &mcp.GetPromptResult{
-		Description: "Workflow to summarize information about a DICOM directory",
-		Messages: []*mcp.PromptMessage{
-			{
-				Role: "user",
-				Content: &mcp.TextContent{Text: "Summarize information about a folder with DICOM images in '" +
-					req.Params.Arguments["directory"] + "'.\n\nStep by step instructions are: \n\n" +
-					"  1. Create a new temporary ROR working directory, use project_init and project_add_data with '" + req.Params.Arguments["directory"] + "'.\n\n" +
-					"  2. Show the number of participants, number of DICOM studies and number of DICOM series.\n\n" +
-					"  3. Show a list of image modalities and the number of series for each.\n\n" +
-					"  4. Show a list of sequence names and the number of studies for each.\n\n" +
-					"  5. Show the date range of the studies in the data folder.\n\n" +
-					"  6. Show a summary of the StudyDescription DICOM tags.\n\n" +
-					"  7. Create up to three examples of image types (like T1, T2, FLAIR) for which the majority of studies have matching image series.",
-				},
-			},
-		},
-	}, nil
+	a, err := promptArgs(req, "directory")
+	if err != nil {
+		return nil, err
+	}
+	return userPrompt("Workflow to summarize information about a DICOM directory",
+		"Summarize information about a folder with DICOM images in '"+a[0]+"'.\n\nStep by step instructions are: \n\n"+
+			"  1. Call project_init with the path of a new, empty folder for a temporary ror project (not the data folder itself), then import the data with project_add_data using path '"+a[0]+"'.\n\n"+
+			"  2. Show the number of participants, number of DICOM studies and number of DICOM series.\n\n"+
+			"  3. Show a list of image modalities and the number of series for each.\n\n"+
+			"  4. Show a list of sequence names and the number of studies for each.\n\n"+
+			"  5. Show the date range of the studies in the data folder.\n\n"+
+			"  6. Show a summary of the StudyDescription DICOM tags.\n\n"+
+			"  7. Create up to three examples of image types (like T1, T2, FLAIR) for which the majority of studies have matching image series."), nil
 }
 
 func downloadDICOMData(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
-	return &mcp.GetPromptResult{
-		Description: "Workflow to download test DICOM data using git",
-		Messages: []*mcp.PromptMessage{
-			{
-				Role: "user",
-				Content: &mcp.TextContent{Text: "Download test DICOM data using git into the directory: " + req.Params.Arguments["directory"] +
-					"\n\nStep by step instructions are: \n\n" +
-					"  1. Create a new directory and change into it with \n" +
-					"     'mkdir " + req.Params.Arguments["directory"] + "; cd " + req.Params.Arguments["directory"] + "'\n\n" +
-					"  2. Clone the hackathon dataset with\n" +
-					"     'git clone https://github.com/ImagingInformatics/hackathon-dataset.git'\n\n" +
-					"  3. Enter the new directory and update the submodules to download the DICOM images with\n" +
-					"     'cd hackathon-dataset; git submodule update --init --recursive'"},
-			},
-		},
-	}, nil
+	a, err := promptArgs(req, "directory")
+	if err != nil {
+		return nil, err
+	}
+	return userPrompt("Workflow to download test DICOM data using git",
+		"Download test DICOM data using git into the directory: "+a[0]+
+			"\n\nStep by step instructions are: \n\n"+
+			"  1. Create a new directory and change into it with \n"+
+			"     'mkdir -p \""+a[0]+"\" && cd \""+a[0]+"\"'\n\n"+
+			"  2. Clone the hackathon dataset with\n"+
+			"     'git clone https://github.com/ImagingInformatics/hackathon-dataset.git'\n\n"+
+			"  3. Enter the new directory and update the submodules to download the DICOM images with\n"+
+			"     'cd hackathon-dataset && git submodule update --init --recursive'"), nil
 }
 
 func searchDICOMData(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
-	return &mcp.GetPromptResult{
-		Description: "Workflow to search for DICOM data on TCIA",
-		Messages: []*mcp.PromptMessage{
-			{
-				Role: "user",
-				Content: &mcp.TextContent{Text: "Identify and download TCIA (https://www.cancerimagingarchive.net/access-data/) data for the following criteria: " + req.Params.Arguments["criteria"] +
-					"\n\nStep by step instructions are: \n\n" +
-					"  1. Use skill.md online at url: https://raw.githubusercontent.com/kirbyju/tcia-query-skill/refs/heads/main/SKILL.md\n\n" +
-					"  2. Use the search functionality to find datasets matching your criteria.\n\n" +
-					"  3. Download the relevant DICOM files to the directory: " + req.Params.Arguments["directory"]},
-			},
-		},
-	}, nil
+	a, err := promptArgs(req, "directory", "criteria")
+	if err != nil {
+		return nil, err
+	}
+	return userPrompt("Workflow to search for DICOM data on TCIA",
+		"Identify and download TCIA (https://www.cancerimagingarchive.net/access-data/) data for the following criteria: "+a[1]+
+			"\n\nStep by step instructions are: \n\n"+
+			"  1. Use skill.md online at url: https://raw.githubusercontent.com/kirbyju/tcia-query-skill/refs/heads/main/SKILL.md\n\n"+
+			"  2. Use the search functionality to find datasets matching your criteria.\n\n"+
+			"  3. Download the relevant DICOM files to the directory: "+a[0]), nil
 }
 
 func designSelectStatement(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
-	return &mcp.GetPromptResult{
-		Description: "Workflow to create a specific select statement",
-		Messages: []*mcp.PromptMessage{
-			{
-				Role: "user",
-				Content: &mcp.TextContent{Text: "We assume that you want to create a select statement for ror that matches with specific DICOM series or studies in " + req.Params.Arguments["directory"] +
-					"\n\nInstructions are: \n\n" + readme_md_content,
-				},
-			},
-		},
-	}, nil
-}
-
-func prompt(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
-
-	return &mcp.GetPromptResult{
-		Description: "Hi prompt",
-		Messages: []*mcp.PromptMessage{
-			{
-				Role:    "user",
-				Content: &mcp.TextContent{Text: "Say hi to " + req.Params.Arguments["name"]},
-			},
-		},
-	}, nil
+	a, err := promptArgs(req, "directory")
+	if err != nil {
+		return nil, err
+	}
+	return userPrompt("Workflow to create a specific select statement",
+		"We assume that you want to create a select statement for ror that matches with specific DICOM series or studies in "+a[0]+
+			"\n\nInstructions are: \n\n"+readme_md_content), nil
 }
 
 var embeddedResources = map[string]string{
@@ -808,70 +918,28 @@ var embeddedResources = map[string]string{
 	"numparticipants": "",
 }
 
+// sessionDirs maps each client connection (*mcp.ServerSession) to the ror project
+// folder it works in. project_init switches it. Connections that have not called
+// project_init use the server's default working directory (-working_directory).
+var sessionDirs sync.Map
+
+// getInputDir returns the working directory of a client connection.
 func getInputDir(ctx context.Context, session *mcp.ServerSession) (string, error) {
+	if session != nil {
+		if dir, ok := sessionDirs.Load(session); ok {
+			return dir.(string), nil
+		}
+	}
 	if input_dir != "" {
 		return input_dir, nil
 	}
-	res, err := session.ListRoots(ctx, nil)
-	if err != nil {
-		return "", fmt.Errorf("listing roots failed: %v", err)
-	}
-	var allroots []string
-	for _, r := range res.Roots {
-		uri_temp := strings.TrimPrefix(r.URI, "file://")
-		allroots = append(allroots, uri_temp)
-	}
-	if len(allroots) == 0 {
-		return "", fmt.Errorf("no roots defined, setup a root first")
-	}
-	dir_path := allroots[0] // should be "./.ror/config"
-	if len(allroots) > 1 {
-		log.Printf("Warning: Multiple roots defined: %v, selecting %s", allroots, dir_path)
-	}
-	return dir_path, nil
+	return "", errors.New("no working directory is set for this connection. Use project_init with the path of a project folder")
 }
 
-// add all fields to the embeddedResources global variable (update them)
-func fillInEmbeddedResources(ctx context.Context, session *mcp.ServerSession) (map[string]string, error) {
-	var err error
-	if input_dir, err = getInputDir(ctx, session); err != nil {
-		return nil, fmt.Errorf("failed to read config file: %v", err)
-	}
-
-	dir_path := input_dir + "/.ror/config" // should be "./.ror/config"
-	config, err := readConfig(dir_path)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read config file: %v", err)
-	}
-	embeddedResources["numstudies"] = fmt.Sprintf("%d", len(config.Data.DataInfo))
-
-	var datasets = make(map[string]map[string]SeriesInfo)
-	datasets = config.Data.DataInfo
-	numSeries := 0
-	for _, v := range datasets {
-		numSeries += len(v)
-	}
-	embeddedResources["numseries"] = fmt.Sprintf("%d", numSeries)
-
-	datasets = config.Data.DataInfo
-	numImages := 0
-	for _, v := range datasets {
-		for _, vv := range v {
-			numImages += vv.NumImages
-		}
-	}
-	embeddedResources["numimages"] = fmt.Sprintf("%d", numImages)
-
-	datasets = config.Data.DataInfo
-	var participants map[string]bool = make(map[string]bool)
-	for _, v := range datasets {
-		for _, vv := range v {
-			participants[fmt.Sprintf("%s%s", vv.PatientID, vv.PatientName)] = true
-		}
-	}
-	numParticipants := len(participants)
-	embeddedResources["numparticipants"] = fmt.Sprintf("%d", numParticipants)
-	return embeddedResources, nil
+// sessionDir returns the working directory of a client connection or "" if none is set.
+func sessionDir(session *mcp.ServerSession) string {
+	dir, _ := getInputDir(nil, session)
+	return dir
 }
 
 func embeddedResource(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
@@ -904,7 +972,7 @@ func embeddedResource(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.R
 			}
 			return &mcp.ReadResourceResult{
 				Contents: []*mcp.ResourceContents{
-					{URI: req.Params.URI, MIMEType: "text/plain", Text: info.Name},
+					{URI: req.Params.URI, MIMEType: "text/plain", Text: info.Keyword},
 				},
 			}, nil
 		} else {
@@ -951,7 +1019,8 @@ func embeddedResource(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.R
 	//	uri_temp := strings.TrimPrefix(r.URI, "file://")
 	//	allroots = append(allroots, uri_temp)
 	//}
-	if input_dir, err = getInputDir(ctx, req.Session); err != nil {
+	input_dir, err := getInputDir(ctx, req.Session)
+	if err != nil {
 		return nil, fmt.Errorf("failed to read config file: %v", err)
 	}
 
@@ -1002,7 +1071,7 @@ func embeddedResource(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.R
 		var participants map[string]bool = make(map[string]bool)
 		for _, v := range datasets {
 			for _, vv := range v {
-				participants[fmt.Sprintf("%s%s", vv.PatientID, vv.PatientName)] = true
+				participants[patientKey(vv.PatientID, vv.PatientName)] = true
 			}
 		}
 		numParticipants := len(participants)
@@ -1022,7 +1091,7 @@ func embeddedResource(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.R
 
 // for dataListStudies
 type args struct {
-	Name string `json:"name" jsonschema:"The patient or participant name to query"`
+	Name string `json:"name,omitempty" jsonschema:"Part of the PatientID or PatientName to filter by. Leave out or use an empty string to list the studies of all patients"`
 }
 
 type argsPath struct {
@@ -1030,12 +1099,8 @@ type argsPath struct {
 }
 
 type argsProjectInit struct {
-	Path string `json:"path" jsonschema:"the directory path for the new project"`
+	Path string `json:"path" jsonschema:"the project folder"`
 	Type string `json:"type" jsonschema:"project type: python, notebook, bash, webapp, or repo-url"`
-}
-
-type argsMessage struct {
-	Message string `json:"message" jsonschema:"the message to log"`
 }
 
 type nameUriPair struct {
@@ -1044,25 +1109,19 @@ type nameUriPair struct {
 }
 
 type argsListTool struct {
-	Roots []nameUriPair `json:"roots" jsonschema:"An array of name / uri pairs"`
+	Roots []nameUriPair `json:"roots,omitempty" jsonschema:"An array of name / uri pairs"`
 }
 
 type argsSelect struct {
 	Message    string                        `json:"message" jsonschema:"general message if the select statement was found"`
 	Select     string                        `json:"select_statement" jsonschema:"the select statement to filter for specific DICOM series"`
 	MatchCount int                           `json:"match_count" jsonschema:"the number of matching series or studies for the select statement"`
-	Matches    [][]SeriesInstanceUIDWithName `json:"matches" jsonschema:"an array with the matching series or studies for the select statement"`
-	Complains  []string                      `json:"complains" jsonschema:"an array with complains why a series or study could did not match"`
+	Matches    [][]SeriesInstanceUIDWithName `json:"matches,omitempty" jsonschema:"an array with the matching series or studies for the select statement"`
+	Complains  []string                      `json:"complains,omitempty" jsonschema:"an array with complains why a series or study could did not match"`
 }
 
 type setSelectMessage struct {
 	Select string `json:"select" jsonschema:"the select statement to filter in DICOM series"`
-}
-
-type argsData struct {
-	Patient string `json:"patient,omitempty" jsonschema:"If string is not empty list information from this patient. Patient is identified by regular expression match on PatientID and PatientName."`
-	Study   string `json:"study,omitempty" jsonschema:"If string is not empty list information from this study"`
-	Series  string `json:"series,omitempty" jsonschema:"If string is not empty list information from this series"`
 }
 
 type argsConfirm struct {
@@ -1078,32 +1137,13 @@ type serverStatus struct {
 	Series   int    `json:"series" jsonschema:"the number of series in the data source"`
 }
 
-// contentTool is a tool that returns unstructured content.
-//
-// Since its output type is 'any', no output schema is created.
-func contentTool(ctx context.Context, req *mcp.CallToolRequest, args args) (*mcp.CallToolResult, any, error) {
-	return &mcp.CallToolResult{
-		Content: []mcp.Content{
-			&mcp.TextContent{Text: "Hi " + args.Name},
-		},
-	}, nil, nil
-}
-
 type result struct {
 	Message string `json:"message" jsonschema:"the message to convey"`
 }
 
-type resultDataInfo struct {
-	Message           string `json:"message" jsonschema:"the message to convey"`
-	Data              string `json:"data" jsonschema:"a map with the individual DICOM series information"`
-	TotalRecordsFound int    `json:"total_records_found" jsonschema:"total number of records found"`
-	ProcessingTimeMs  int64  `json:"processing_time_ms" jsonschema:"time taken to process the request in milliseconds"`
-	DataSourcePath    string `json:"data_source_path" jsonschema:"path to the data source"`
-}
-
 type resultPatients struct {
 	Message           string   `json:"message"`
-	Patients          []string `json:"patients"`
+	Patients          []string `json:"patients,omitempty"`
 	TotalRecordsFound int      `json:"total_records_found" jsonschema:"total number of records found"`
 	ProcessingTimeMs  int64    `json:"processing_time_ms" jsonschema:"time taken to process the request in milliseconds"`
 	DataSourcePath    string   `json:"data_source_path" jsonschema:"path to the data source"`
@@ -1118,21 +1158,17 @@ type studyInfo struct {
 
 type resultStudies struct {
 	Message           string               `json:"message"`
-	Studies           map[string]studyInfo `json:"studies"`
+	Studies           map[string]studyInfo `json:"studies,omitempty"`
 	TotalRecordsFound int                  `json:"total_records_found" jsonschema:"total number of records found"`
 	ProcessingTimeMs  int64                `json:"processing_time_ms" jsonschema:"time taken to process the request in milliseconds"`
 	DataSourcePath    string               `json:"data_source_path" jsonschema:"path to the data source"`
-}
-
-type resultStudyInfo struct {
-	Message string `json:"message" jsonschema:"the message to convey"`
-	Data    string `json:"data" jsonschema:"an array with the DICOM study information, each study entry has properties such as PatientID, PatientName, StudyDate"`
 }
 
 type seriesOutput struct {
 	PatientID         string `json:"patient_id" jsonschema:"the patient ID"`
 	PatientName       string `json:"patient_name" jsonschema:"the patient name"`
 	StudyDate         string `json:"study_date" jsonschema:"the study date"`
+	SeriesNumber      int    `json:"series_number" jsonschema:"the DICOM SeriesNumber (acquisition order within the study)"`
 	SeriesDescription string `json:"series_description" jsonschema:"the series description"`
 	Modality          string `json:"modality" jsonschema:"the modality"`
 	NumberOfImages    int    `json:"number_of_images" jsonschema:"the number of images"`
@@ -1141,26 +1177,21 @@ type seriesOutput struct {
 }
 
 type resultSeriesInfo struct {
-	Message           string                  `json:"message" jsonschema:"the message to convey"`
-	Series            map[string]seriesOutput `json:"series" jsonschema:"an object with SeriesInstanceUID DICOM tag as key and DICOM series information"`
-	TotalRecordsFound int                     `json:"total_records_found" jsonschema:"total number of records found"`
-	ProcessingTimeMs  int64                   `json:"processing_time_ms" jsonschema:"time taken to process the request in milliseconds"`
-	DataSourcePath    string                  `json:"data_source_path" jsonschema:"path to the data source"`
+	Message           string         `json:"message" jsonschema:"the message to convey"`
+	Series            []seriesOutput `json:"series,omitempty" jsonschema:"the DICOM series sorted by patient, study date and time, study and SeriesNumber"`
+	TotalRecordsFound int            `json:"total_records_found" jsonschema:"total number of records found"`
+	Returned          int            `json:"returned"`
+	NextCursor        string         `json:"next_cursor,omitempty"`
+	ProcessingTimeMs  int64          `json:"processing_time_ms" jsonschema:"time taken to process the request in milliseconds"`
+	DataSourcePath    string         `json:"data_source_path" jsonschema:"path to the data source"`
 }
 
 type TagInfo struct {
 	Group   string `json:"group" jsonschema:"the DICOM tag group in hexadecimal notation (like 0x0008)"`
 	Element string `json:"element" jsonschema:"the DICOM tag element in hexadecimal notation (like 0x0020)"`
+	Name    string `json:"name,omitempty" jsonschema:"the DICOM keyword of the tag (like StudyDate), empty for private tags"`
 	Value   string `json:"value" jsonschema:"the tag value"`
-	VR      string `json:"vr" jsonschema:"the value representation"`
-}
-
-type resultTags struct {
-	Message           string    `json:"message" jsonschema:"the message to convey"`
-	Tags              []TagInfo `json:"tags" jsonschema:"an array of DICOM tag information"`
-	TotalRecordsFound int       `json:"total_records_found" jsonschema:"total number of records found"`
-	ProcessingTimeMs  int64     `json:"processing_time_ms" jsonschema:"time taken to process the request in milliseconds"`
-	DataSourcePath    string    `json:"data_source_path" jsonschema:"path to the data source"`
+	VR      string `json:"vr" jsonschema:"the kind of value as detected by ror: categorical, numeric, uid, date, ... (not the DICOM VR)"`
 }
 
 // if we clear out the data cache we need a result that reports the total numbers
@@ -1177,121 +1208,66 @@ type resultDataCache struct {
 
 // TOOL
 func projectTool(ctx context.Context, req *mcp.CallToolRequest, args *argsProjectInit) (*mcp.CallToolResult, *result, error) {
-	// only init if a directory already exists and its not yet a ror folder
-
-	var err error
-	if input_dir, err = getInputDir(ctx, req.Session); err == nil {
-		var absolute_input_dir string
-		if absolute_input_dir, err = filepath.Abs(input_dir); err != nil {
-			return nil, &result{Message: "Error, could not get absolute path for input directory."}, err
-		}
-		real_input_dir, err := filepath.EvalSymlinks(absolute_input_dir)
-		if err != nil {
-			return nil, &result{Message: "Error, could not resolve symbolic link for input directory."}, err
-		}
-		real_args_path, err := filepath.EvalSymlinks(args.Path)
-		if err != nil {
-			return nil, &result{Message: "Error, could not resolve symbolic link for args path."}, err
-		}
-
-		if real_input_dir == real_args_path {
-			// is this a ror folder?
-			if _, err = os.Stat(real_input_dir + "/.ror/config"); err != nil {
-				// if we do not have a config file we can create it now - new ror folder
-				// use the provided project type
-				init_type := args.Type
-
-				repo_url := ""
-				if init_type == "repo-url" {
-					// ask for the repo url
-					res, err := req.Session.Elicit(ctx, &mcp.ElicitParams{
-						Message: "provide the git repository url to clone",
-						RequestedSchema: &jsonschema.Schema{
-							Type: "object",
-							Properties: map[string]*jsonschema.Schema{
-								"repo_url": {Type: "string"},
-							},
-						},
-					})
-					if err != nil {
-						return nil, nil, fmt.Errorf("eliciting failed: %v", err)
-					}
-					repo_url = res.Content["repo_url"].(string)
-				}
-				dir_path := input_dir + "/.ror"
-				project_token := ""
-				err = createTemplateFolders(dir_path, init_type, "LLM User", "", repo_url, project_token)
-				if err != nil {
-					return nil, &result{Message: "Error, could not create template folders."}, err
-				}
-				return nil, &result{Message: "Done. Now change the files entrypoint.sh, stub.py and .ror/virt/Dockerfile to implement your solution. Ensure that generated DICOM images contain stable UIDs, e.g. same uid is generated when run more than once for the same version of your AI. Ensure that you fill or keep DICOM tag 'InstitutionName' (name of your project). Build the docker container using 'docker build -t <image_name> -f .ror/virt/Dockerfile .'. In file 'select.statement' fill in your select statement, the name of your image and tag. Export your build images using 'docker save <image_name> | pigz > <output_file>.tar.gz' and provide this file together with the select.statement file for PACS integration."}, err
-
-				/*
-					// create a ror folder here
-					dir_path := real_input_dir + "/.ror"
-					if _, err := os.Stat(dir_path); !os.IsNotExist(err) {
-						return nil, &result{Message: "Error, this directory has already been initialized. Delete the .ror directory to do this again."}, err
-						// exitGracefully(errors.New("this directories has already been initialized. Delete the .ror directory to do this again"))
-					}
-					if err := os.Mkdir(dir_path, 0700); os.IsExist(err) {
-						return nil, &result{Message: "Error, directory already exists."}, err
-						//exitGracefully(errors.New("directory already exists"))
-					}
-
-					var annotate Annotate
-					annotate.Ontology = nil // by default we don't have an ontology available
-					data := Config{
-						Date: time.Now().String(),
-						Author: AuthorInfo{
-							Name:  "LLM User",
-							Email: "",
-						},
-						CallString:       "python ./stub.py {}", // {} points to the main folder, we need also the {output} here
-						SeriesFilter:     ".*",
-						SeriesFilterType: "glob",
-						ProjectType:      init_type,
-						SortDICOM:        true,
-						ProjectName:      path.Base(real_input_dir),
-						ProjectToken:     "",
-						LastDataFolder:   "",
-						Annotate:         annotate,
-					}
-					data.Viewer = Viewer{
-						TextColor: "#000000",
-						Clip:      []float32{5, 95},
-					}
-					if !data.writeConfig() {
-						return nil, &result{Message: "Error, could not write config file."}, err
-						//exitGracefully(errors.New("could not write config file"))
-					}
-				*/
-			}
-			return nil, &result{Message: "Everything is ok, this folder is already the current working folder."}, err
-		} else {
-			return nil, &result{Message: fmt.Sprintf("Error, a ror directory (%s) was already specified, its different from %s. Restart the mcp server with 'ror mcp -working_directory %s'.", real_input_dir, real_args_path, real_args_path)}, err
-		}
+	if strings.TrimSpace(args.Path) == "" {
+		return nil, nil, errors.New("provide the path of the project folder")
 	}
-	// both paths could be symbolic links, we need to resolve them to the real path before we compare them
-	real_input_dir, err := filepath.EvalSymlinks(input_dir)
+	dir := args.Path
+	if !filepath.IsAbs(dir) {
+		dir = filepath.Join(input_dir, dir)
+	}
+	created := false
+	if info, err := os.Stat(dir); os.IsNotExist(err) {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return nil, nil, fmt.Errorf("could not create the project folder %s: %v", dir, err)
+		}
+		created = true
+	} else if err != nil {
+		return nil, nil, fmt.Errorf("could not access %s: %v", dir, err)
+	} else if !info.IsDir() {
+		return nil, nil, fmt.Errorf("%s is a file, not a folder", dir)
+	}
+	// resolve symbolic links so that the same folder always has the same name
+	dir, err := filepath.EvalSymlinks(dir)
 	if err != nil {
-		return nil, &result{Message: "Error, could not resolve symbolic link for input directory."}, err
-	}
-	real_args_path, err := filepath.EvalSymlinks(args.Path)
-	if err != nil {
-		return nil, &result{Message: "Error, could not resolve symbolic link for args path."}, err
-	}
-	if real_input_dir != real_args_path {
-		return nil, &result{Message: fmt.Sprintf("Error, the requested directory (%s) is different from the working_directory specified when the mcp_server was started (%s).", real_input_dir, real_args_path)}, err
+		return nil, nil, fmt.Errorf("could not resolve %s: %v", args.Path, err)
 	}
 
-	// read the config
-	dir_path := real_args_path + "/.ror/config"
-	_, err = readConfig(dir_path)
-	if err == nil {
-		return nil, &result{Message: "Error, a config file exists already at that location. Remove .ror/ or use a different directory."}, err
+	if _, err := os.Stat(filepath.Join(dir, ".ror", "config")); err == nil {
+		sessionDirs.Store(req.Session, dir)
+		return nil, &result{Message: "Switched this connection to the existing ror project in " + dir + ". Nothing was changed. Use server_status to see the loaded data, or project_add_data to import DICOM data."}, nil
 	}
 
-	return nil, &result{Message: "Error, not yet implemented."}, err
+	repo_url := ""
+	if args.Type == "repo-url" {
+		res, err := req.Session.Elicit(ctx, &mcp.ElicitParams{
+			Message: "provide the git repository url to clone",
+			RequestedSchema: &jsonschema.Schema{
+				Type: "object",
+				Properties: map[string]*jsonschema.Schema{
+					"repo_url": {Type: "string"},
+				},
+				Required: []string{"repo_url"},
+			},
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("project type 'repo-url' needs a git repository url but asking the user for it failed: %v. Use a different project type instead", err)
+		}
+		url, ok := res.Content["repo_url"].(string)
+		if res.Action != "accept" || !ok || url == "" {
+			return nil, nil, errors.New("no git repository url was provided, the project was not created")
+		}
+		repo_url = url
+	}
+	if err := createTemplateFolders(filepath.Join(dir, ".ror"), args.Type, "LLM User", "", repo_url, ""); err != nil {
+		return nil, nil, fmt.Errorf("could not create the ror project in %s: %v", dir, err)
+	}
+	sessionDirs.Store(req.Session, dir)
+	note := ""
+	if created {
+		note = " (the folder was created)"
+	}
+	return nil, &result{Message: "Created a new ror project in " + dir + note + ", it is now the current project of this connection. Next, import DICOM data with project_add_data. " +
+		"To build a workflow change the files entrypoint.sh, stub.py and .ror/virt/Dockerfile to implement your solution. Ensure that generated DICOM images contain stable UIDs, e.g. same uid is generated when run more than once for the same version of your AI. Ensure that you fill or keep DICOM tag 'InstitutionName' (name of your project). Build the docker container using 'docker build -t <image_name> -f .ror/virt/Dockerfile .'. In file 'select.statement' fill in your select statement, the name of your image and tag. Export your build images using 'docker save <image_name> | pigz > <output_file>.tar.gz' and provide this file together with the select.statement file for PACS integration."}, nil
 }
 
 // TOOL
@@ -1300,24 +1276,17 @@ func clearOutDataCacheTool(ctx context.Context, req *mcp.CallToolRequest, input 
 	if !input.Confirm {
 		return nil, nil, fmt.Errorf("Confirmation required: This action will delete all imported data references from the current ror project. Set 'confirm' to true to proceed.")
 	}
-	// find out if there is data, if there is no ror folder produce an error
-	var err error
-	if input_dir, err = getInputDir(ctx, req.Session); err != nil {
-		return nil, &resultDataCache{Message: "Error could not get ror directory."}, err
-	}
-	// make the config
-	dir_path := input_dir + "/.ror/config"
-	config, err := readConfig(dir_path)
+	input_dir, config, err := openProject(req.Session, false)
 	if err != nil {
-		return nil, &resultDataCache{Message: "Error could not read config file from ror directory."}, err
+		return nil, nil, err
 	}
 
 	config.Data.DataInfo = make(map[string]map[string]SeriesInfo)
 	config.Data.Path = ""
 
-	// this will use input_dir to write
+	// writes back to the project folder the config was read from
 	if !config.writeConfig() {
-		return nil, &resultDataCache{Message: "Error could not write config file into ror directory."}, err
+		return nil, nil, errWriteConfig
 	}
 
 	elapsed := time.Since(start).Milliseconds()
@@ -1333,346 +1302,134 @@ func clearOutDataCacheTool(ctx context.Context, req *mcp.CallToolRequest, input 
 	}, nil
 }
 
-func changeRootTool(ctx context.Context, req *mcp.CallToolRequest, args *args) (*mcp.CallToolResult, *resultDataCache, error) {
-	//req.Session.Roots.append({uri: "file://" + args[0], name: "RootFolder"})
-	// This is not enough, the getInputDir will lookup the value from the roots again, we need to add the input_dir there.
-	// Right now the only place we can add it is from the client (MCP Inspector).
-	input_dir = args.Name
-	return nil, &resultDataCache{Message: "Changed to the new root path", NumStudies: 0, NumSeries: 0, NumImages: 0}, nil
+var selectComments = regexp.MustCompile("/[*]([^*]|[\r\n]|([*]+([^*/]|[\r\n])))*[*]+/")
+
+// parseSelect parses a SELECT statement (comments are removed first).
+// The parser keeps its state in package globals, callers must hold mcpToolMu
+// (all tools except project_add_data run with it held, see mcpSafetyMiddleware).
+func parseSelect(statement string) (AST, error) {
+	InitParser()
+	yyDebug = 0
+	yyParse(&exprLex{line: []byte(selectComments.ReplaceAllString(statement, " "))})
+	if errorOnParse {
+		return AST{}, fmt.Errorf("the select statement could not be parsed:\n%s\nRead the resource embedded:select-grammar for the syntax", strings.Join(errorMessages, ""))
+	}
+	return ast, nil
+}
+
+// selectResult evaluates a parsed statement against the loaded data.
+func selectResult(a AST, data map[string]map[string]SeriesInfo, message string) *argsSelect {
+	matches, complains := findMatchingSets(a, data)
+	switch {
+	case len(data) == 0:
+		message += ". No DICOM data is loaded, use project_add_data to test the statement against data"
+	case len(matches) == 0:
+		message += ", but no matching datasets found"
+	}
+	return &argsSelect{
+		Message:    message,
+		Select:     ast2Select(a),
+		MatchCount: len(matches),
+		Matches:    matches,
+		Complains:  complains,
+	}
 }
 
 func suggestSelectStatementTool(ctx context.Context, req *mcp.CallToolRequest, input NoInput) (*mcp.CallToolResult, *argsSelect, error) {
-	var err error
-	if input_dir, err = getInputDir(ctx, req.Session); err != nil {
-		return nil, &argsSelect{Message: "Error could not get ror directory. Your workspace is expected to be a ror directory (contains a .ror/config file)."}, err
-	}
-	// make the config
-	dir_path := input_dir + "/.ror/config"
-	config, err := readConfig(dir_path)
+	_, config, err := openProject(req.Session, true)
 	if err != nil {
-		return nil, &argsSelect{Message: "Error could not read config file from ror directory. Maybe this is caused by a permission issue? Make sure that the current user can read the content in the workspaces .ror/ folder."}, err
+		return nil, nil, err
 	}
-
-	// now suggest a select statement for the current data
-
-	if config.Data.DataInfo == nil {
-		return nil, &argsSelect{Message: "Error no data loaded."}, err
-		//		exitGracefully(fmt.Errorf("to suggest a selection we need some data first. Use\n\t%s config --data <path to DICOMs>", own_name))
+	const seed = "Select series from series where series has Modality containing MR"
+	start, err := parseSelect(seed)
+	if err != nil {
+		return nil, nil, fmt.Errorf("internal error, could not parse the initial statement %q: %v", seed, err)
 	}
-
-	// get dataset and ast from config
-	// create an ast
-	// fmt.Println("Suggested abstract syntax tree for your data:")
-	InitParser()
-	line := []byte("Select series from series where series has Modality containing MR")
-	yyParse(&exprLex{line: line})
-	if errorOnParse {
-		msg := ""
-		for _, em := range errorMessages {
-			msg += em
-		}
-		return nil, &argsSelect{
-			Message:    fmt.Sprintf("could not parse default select statement:\n%s\n%s", "Select series from series where series has Modality containing MR", msg),
-			Select:     "",
-			MatchCount: 0,
-			Matches:    nil,
-			Complains:  nil,
-		}, nil
-
-		// exitGracefully(fmt.Errorf("could not parse select statement:\n%s\n%s", config.SeriesFilter, msg))
-	}
-
 	// TODO: this uses the old style RuleSet instead of generating a RuleSetL
-	ast, _ := ast.improveAST(config.Data.DataInfo, func(counter int, total int, bestL2 float64) {
-		if req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{
-			ProgressToken: req.Params.GetProgressToken(),
-			Progress:      float64(counter),
-			Total:         float64(total),
-			Message:       fmt.Sprintf("Progress %d of %d, best L2 currently %f", counter, total, bestL2),
-		}) != nil {
-			// cannot notify progress
-			fmt.Println("Could not notify progress")
-		}
+	improved, _ := start.improveAST(config.Data.DataInfo, func(counter int, total int, bestL2 float64) {
+		notifyProgress(ctx, req, float64(counter), float64(total),
+			fmt.Sprintf("Progress %d of %d, best L2 currently %f", counter, total, bestL2))
 	})
-	//fmt.Println(humanizeFilter(ast))
-
-	matches, complains := findMatchingSets(ast, config.Data.DataInfo)
-	//postfix := "s"
-	//if len(matches) == 1 {
-	//	postfix = ""
-	//}
-	//fmt.Printf("Given our current test data we can identify %d matching dataset%s.\n", len(matches), postfix)
-
-	return nil, &argsSelect{
-		Message:    "Success suggesting a new select statement",
-		Select:     strings.Join(humanizeFilter(ast), "\n"),
-		MatchCount: len(matches),
-		Matches:    matches,
-		Complains:  complains,
-	}, nil
+	res := selectResult(improved, config.Data.DataInfo, "Suggested a new select statement (not saved, use set_new_select_statement to keep it)")
+	res.Select = strings.Join(humanizeFilter(improved), "\n")
+	return nil, res, nil
 }
 
 func validateSelectStatementTool(ctx context.Context, req *mcp.CallToolRequest, args *setSelectMessage) (*mcp.CallToolResult, *argsSelect, error) {
-	var err error
-	if input_dir, err = getInputDir(ctx, req.Session); err != nil {
-		return nil, &argsSelect{Message: "Error could not get ror directory. Your workspace is expected to be a ror directory (contains a .ror/config file)."}, err
-	}
-	// make the config
-	dir_path := input_dir + "/.ror/config"
-	config, err := readConfig(dir_path)
+	_, config, err := openProject(req.Session, false)
 	if err != nil {
-		return nil, &argsSelect{Message: "Error could not read config file from ror directory. Maybe this is caused by a permission issue? Make sure that the current user can read the content in the workspaces .ror/ folder."}, err
+		return nil, nil, err
 	}
-	config_series_filter := string(args.Select)
-
-	comments := regexp.MustCompile("/[*]([^*]|[\r\n]|([*]+([^*/]|[\r\n])))*[*]+/")
-	series_filter_no_comments := comments.ReplaceAllString(config_series_filter, " ")
-
-	// now parse the input string
-	InitParser()
-	//yyErrorVerbose = true
-	yyDebug = 0
-
-	line := []byte(series_filter_no_comments)
-	yyParse(&exprLex{line: line})
-	if !errorOnParse {
-		//s, _ := json.MarshalIndent(ast, "", "  ")
-		//ss := humanizeFilter(ast)
-		//type Msg struct {
-		//	Messages  []string `json:"messages"`
-		//	Ast       AST      `json:"ast"`
-		//	Matches   int      `json:"matches"`
-		//	Complains []string `json:"complains"`
-		//}
-		//fmt.Printf("Parsing series filter successful\n%s\n%s\n", string(s), strings.Join(ss[:], "\n"))
-		config.SeriesFilterType = "select"
-		// check if we have any matches - cheap for us here
-		matches, complains := findMatchingSets(ast, config.Data.DataInfo)
-		//fmt.Printf("Given our current test data we can identify %d matching dataset%s.\n", len(matches), postfix)
-		//out := Msg{Messages: ss, Ast: ast, Matches: len(matches), Complains: complains}
-		//human_enc, err := json.MarshalIndent(out, "", "  ")
-		//if err != nil {
-		//	fmt.Println(err)
-		//}
-		//msg = fmt.Sprintln(string(human_enc))
-
-		//config.SeriesFilter = config_series_filter
-		//if !config.writeConfig() {
-		//	return nil, &argsSelect{Message: "Error could not write config file into ror directory."}, err
-		//}
-
-		msg2 := ""
-		if len(matches) == 0 {
-			msg2 = ", but no matching datasets found"
-		}
-
-		return nil, &argsSelect{
-			Message:    "Success parsing the select statement" + msg2,
-			Select:     ast2Select(ast), // shouldn't this be structured information instead?
-			MatchCount: len(matches),
-			Matches:    matches,
-			Complains:  complains,
-		}, nil
+	a, err := parseSelect(args.Select)
+	if err != nil {
+		// an invalid statement is a valid answer for this tool, report it as a result
+		return nil, &argsSelect{Message: "Error, " + err.Error(), MatchCount: -1}, nil
 	}
-
-	// maybe its a simple glob expression? We should add in any case
-	//fmt.Println("We tried to parse the series filter but failed. Maybe you just want to grep?")
-	// exitGracefully(errors.New("we tried to parse the series filter but failed"))
-	// config.SeriesFilterType = "glob"
-
-	// in case of an error we can print out the error messages collected during parsing
-	msg := ", errors:\n"
-	for _, em := range errorMessages {
-		msg += em
-	}
-	//fmt.Println("Assuming a simple glob type filter now.")
-
-	return nil, &argsSelect{
-		Message:    fmt.Sprintf("Error, the select statement could not be parsed successfully%s", msg),
-		Select:     "",
-		MatchCount: -1,
-		Matches:    [][]SeriesInstanceUIDWithName{},
-		Complains:  []string{},
-	}, nil
+	return nil, selectResult(a, config.Data.DataInfo, "Success parsing the select statement (not saved)"), nil
 }
 
 func setSelectTool(ctx context.Context, req *mcp.CallToolRequest, args *setSelectMessage) (*mcp.CallToolResult, *argsSelect, error) {
-	var err error
-	if input_dir, err = getInputDir(ctx, req.Session); err != nil {
-		return nil, &argsSelect{Message: "Error could not get ror directory. Your workspace is expected to be a ror directory (contains a .ror/config file)."}, err
-	}
-	// make the config
-	dir_path := input_dir + "/.ror/config"
-	config, err := readConfig(dir_path)
+	_, config, err := openProject(req.Session, false)
 	if err != nil {
-		return nil, &argsSelect{Message: "Error could not read config file from ror directory. Maybe this is caused by a permission issue? Make sure that the current user can read the content in the workspaces .ror/ folder."}, err
+		return nil, nil, err
 	}
-	config_series_filter := string(args.Select)
-	if len(config_series_filter) == 0 {
-		return nil, &argsSelect{Message: "Error, the select statement is empty."}, err
+	if strings.TrimSpace(args.Select) == "" {
+		return nil, nil, errors.New("the select statement is empty. Provide a statement like: SELECT series FROM study WHERE series has Modality = 'MR'")
 	}
-
-	comments := regexp.MustCompile("/[*]([^*]|[\r\n]|([*]+([^*/]|[\r\n])))*[*]+/")
-	series_filter_no_comments := comments.ReplaceAllString(config_series_filter, " ")
-
-	// now parse the input string
-	InitParser()
-	//yyErrorVerbose = true
-	yyDebug = 0
-
-	line := []byte(series_filter_no_comments)
-	yyParse(&exprLex{line: line})
-	if !errorOnParse {
-		//s, _ := json.MarshalIndent(ast, "", "  ")
-		//ss := humanizeFilter(ast)
-		//type Msg struct {
-		//	Messages  []string `json:"messages"`
-		//	Ast       AST      `json:"ast"`
-		//	Matches   int      `json:"matches"`
-		//	Complains []string `json:"complains"`
-		//}
-		//fmt.Printf("Parsing series filter successful\n%s\n%s\n", string(s), strings.Join(ss[:], "\n"))
-		config.SeriesFilterType = "select"
-		// check if we have any matches - cheap for us here
-		matches, complains := findMatchingSets(ast, config.Data.DataInfo)
-		//fmt.Printf("Given our current test data we can identify %d matching dataset%s.\n", len(matches), postfix)
-		//out := Msg{Messages: ss, Ast: ast, Matches: len(matches), Complains: complains}
-		//human_enc, err := json.MarshalIndent(out, "", "  ")
-		//if err != nil {
-		//	fmt.Println(err)
-		//}
-		//msg = fmt.Sprintln(string(human_enc))
-
-		config.SeriesFilter = config_series_filter
-		if !config.writeConfig() {
-			return nil, &argsSelect{Message: "Error could not write config file into ror directory."}, err
-		}
-
-		msg2 := ""
-		if len(matches) == 0 {
-			msg2 = ", but no matching datasets found"
-		}
-
-		return nil, &argsSelect{
-			Message:    "Success parsing the select statement" + msg2,
-			Select:     ast2Select(ast), // shouldn't this be structured information instead?
-			MatchCount: len(matches),
-			Matches:    matches,
-			Complains:  complains,
-		}, nil
+	a, err := parseSelect(args.Select)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%v\nThe current select statement was not changed", err)
 	}
-
-	// maybe its a simple glob expression? We should add in any case
-	//fmt.Println("We tried to parse the series filter but failed. Maybe you just want to grep?")
-	// exitGracefully(errors.New("we tried to parse the series filter but failed"))
-	// config.SeriesFilterType = "glob"
-
-	// in case of an error we can print out the error messages collected during parsing
-	msg := ", errors:\n"
-	for _, msg := range errorMessages {
-		msg += msg
+	res := selectResult(a, config.Data.DataInfo, "Saved the new select statement")
+	config.SeriesFilterType = "select"
+	config.SeriesFilter = args.Select
+	if !config.writeConfig() {
+		return nil, nil, errWriteConfig
 	}
-	//fmt.Println("Assuming a simple glob type filter now.")
-
-	return nil, &argsSelect{
-		Message:    fmt.Sprintf("Error, the select statement could not be parsed successfully%s", msg),
-		Select:     "",
-		MatchCount: -1,
-		Matches:    [][]SeriesInstanceUIDWithName{},
-		Complains:  []string{},
-	}, nil
+	return nil, res, nil
 }
 
+var whitespace = regexp.MustCompile(`\s+`)
+
 func showSelectTool(ctx context.Context, req *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, *argsSelect, error) {
-	var err error
-	if input_dir, err = getInputDir(ctx, req.Session); err != nil {
-		return nil, &argsSelect{Message: "Error could not get ror directory."}, err
-	}
-	// make the config
-	dir_path := input_dir + "/.ror/config"
-	config, err := readConfig(dir_path)
+	_, config, err := openProject(req.Session, false)
 	if err != nil {
-		return nil, &argsSelect{Message: "Error could not read config file from ror directory."}, err
+		return nil, nil, err
 	}
-
-	if len(config.Data.DataInfo) == 0 {
-		return nil, &argsSelect{Message: "No data loaded, please add data first using the add/data tool."}, nil
+	if strings.TrimSpace(config.SeriesFilter) == "" || config.SeriesFilterType != "select" {
+		return nil, &argsSelect{Message: fmt.Sprintf("No select statement has been set yet (current filter is %q of type %q). Use suggest_select_statement or set_new_select_statement to create one", config.SeriesFilter, config.SeriesFilterType)}, nil
 	}
-
-	comments := regexp.MustCompile("/[*]([^*]|[\r\n]|([*]+([^*/]|[\r\n])))*[*]+/")
-	series_filter_no_comments := comments.ReplaceAllString(config.SeriesFilter, " ")
-	select_str := ""
-	// now parse the input string
-	InitParser()
-	line := []byte(series_filter_no_comments)
-	yyParse(&exprLex{line: line})
-	matches := make([][]SeriesInstanceUIDWithName, 0)
-	complains := make([]string, 0)
-	if !errorOnParse {
-		s, _ := json.MarshalIndent(ast, "", "  ")
-		// ss := humanizeFilter(ast)
-		select_str += string(s) // strings.Join(ss, " ") // fmt.Sprintf("Parsing series filter\n%s\n%s\n", string(s), ss)
-		// config.SeriesFilterType = "select"
-		// check if we have any matches - cheap for us here
-		matches, complains = findMatchingSets(ast, config.Data.DataInfo)
-		//postfix := "s"
-		//if len(matches) == 1 {
-		//	postfix = ""
-		//}
-		//select_str += fmt.Sprintf("Given our current test data we can identify %d matching dataset%s.\n", len(matches), postfix)
+	a, err := parseSelect(config.SeriesFilter)
+	if err != nil {
+		return nil, nil, fmt.Errorf("the stored select statement %q is not valid: %v. Use set_new_select_statement to replace it", config.SeriesFilter, err)
 	}
-
-	// return that we cleared out the data cache, return the current number of dataset as well
-	var warning string = ""
-	if len(matches) == 0 {
-		warning = ", but no matching datasets found"
-	}
-
-	space := regexp.MustCompile(`\s+`)
-	//str = space.ReplaceAllString(str, " ")
-	return nil, &argsSelect{
-		Message:    "Valid select statement" + warning,
-		Select:     space.ReplaceAllString(strings.Replace(ast2Select(ast), "\n", "", -1), " "), // shouldn't this be structured information instead?
-		MatchCount: len(matches),
-		Matches:    matches,
-		Complains:  complains,
-	}, nil
+	res := selectResult(a, config.Data.DataInfo, "Current select statement")
+	res.Select = whitespace.ReplaceAllString(strings.ReplaceAll(res.Select, "\n", ""), " ")
+	return nil, res, nil
 }
 
 func dataListPatients(ctx context.Context, req *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, *resultPatients, error) {
 	start := time.Now()
-	var err error
-	if input_dir, err = getInputDir(ctx, req.Session); err != nil {
-		return nil, &resultPatients{Message: "Error could not get ror directory."}, err
-	}
-	// make the config
-	dir_path := input_dir + "/.ror/config"
-	config, err := readConfig(dir_path)
+	input_dir, config, err := openProject(req.Session, true)
 	if err != nil {
-		return nil, &resultPatients{Message: "Error could not read config file from ror directory."}, err
+		return nil, nil, err
 	}
 
-	if len(config.Data.DataInfo) == 0 {
-		return nil, &resultPatients{Message: "No data loaded, please add data first using the add/data tool."}, nil
-	}
-
-	var participantsMap map[string]bool = make(map[string]bool)
+	// one entry per patient (patientKey), shown as patientLabel
+	participantsMap := make(map[string]string)
 	for _, element := range config.Data.DataInfo {
 		for _, element2 := range element {
-			name := element2.PatientID
-			if element2.PatientName != "" && element2.PatientName != name {
-				name = name + "-" + element2.PatientName
-			}
-			participantsMap[name] = true
+			participantsMap[patientKey(element2.PatientID, element2.PatientName)] = patientLabel(element2.PatientID, element2.PatientName)
 		}
 	}
-	var participants []string = make([]string, 0, len(participantsMap))
-	for k := range participantsMap {
-		participants = append(participants, k)
+	participants := make([]string, 0, len(participantsMap))
+	for _, label := range participantsMap {
+		participants = append(participants, label)
 	}
+	sort.Strings(participants)
 	elapsed := time.Since(start).Milliseconds()
 	return nil, &resultPatients{
-		Message:           "List of accessible patient ids from " + config.Data.Path + ". Each patient will have associated studies that in turn have series with tag information.",
+		Message:           "List of patients in " + config.Data.Path + ". Each entry is the PatientID, followed by '-' and the PatientName if the name is set and differs from the id. Use an entry (or a part of it) as 'name' in get_study_info to list the studies of that patient.",
 		Patients:          participants,
 		TotalRecordsFound: len(participants),
 		ProcessingTimeMs:  elapsed,
@@ -1683,27 +1440,14 @@ func dataListPatients(ctx context.Context, req *mcp.CallToolRequest, _ any) (*mc
 // name could be a part of a patient name.
 func dataListStudies(ctx context.Context, req *mcp.CallToolRequest, args *args) (*mcp.CallToolResult, *resultStudies, error) {
 	start := time.Now()
-	var err error
-	if input_dir, err = getInputDir(ctx, req.Session); err != nil {
-		return nil, &resultStudies{Message: "Error could not get ror directory."}, err
-	}
-	// make the config
-	dir_path := input_dir + "/.ror/config"
-	config, err := readConfig(dir_path)
+	input_dir, config, err := openProject(req.Session, true)
 	if err != nil {
-		return nil, &resultStudies{Message: "Error could not read config file from ror directory."}, err
-	}
-
-	if len(config.Data.DataInfo) == 0 {
-		return nil, &resultStudies{Message: "No data loaded, please add data first using the add/data tool."}, nil
+		return nil, nil, err
 	}
 	var studyAndDate map[string]studyInfo = make(map[string]studyInfo, 0)
 	for key, element := range config.Data.DataInfo { // study
 		for _, element2 := range element { // series
-			name := element2.PatientID
-			if element2.PatientName != "" && element2.PatientName != name {
-				name = name + "-" + element2.PatientName
-			}
+			name := patientLabel(element2.PatientID, element2.PatientName)
 
 			studyDate := ""
 			for _, a := range element2.All {
@@ -1744,24 +1488,86 @@ func dataListStudies(ctx context.Context, req *mcp.CallToolRequest, args *args) 
 }
 
 type argsSeries struct {
-	StudyInstanceUIDs []string `json:"study_instance_uids" jsonschema:"List of StudyInstanceUIDs for the studies to query. If empty, returns series for all studies."`
+	StudyInstanceUIDs []string `json:"study_instance_uids,omitempty" jsonschema:"List of StudyInstanceUIDs for the studies to query. If empty, returns series for all studies."`
+	Limit             int      `json:"limit,omitempty"`
+	Cursor            string   `json:"cursor,omitempty"`
+}
+
+// paging limits: series are small records, tag lists are about 10 KB per series
+const (
+	seriesPageDefault = 100
+	seriesPageMax     = 1000
+	tagsPageDefault   = 10
+	tagsPageMax       = 50
+)
+
+// pageBounds returns the range [start, end) of the page selected by cursor and limit
+// in a list with total entries, and the cursor of the following page ("" on the last page).
+// Cursors are opaque to clients, they encode the offset of the first entry.
+func pageBounds(cursor string, limit, defaultLimit, maxLimit, total int) (int, int, string, error) {
+	if limit <= 0 {
+		limit = defaultLimit
+	}
+	if limit > maxLimit {
+		limit = maxLimit
+	}
+	start := 0
+	if cursor != "" {
+		raw, err := base64.RawURLEncoding.DecodeString(cursor)
+		if err == nil {
+			start, err = strconv.Atoi(strings.TrimPrefix(string(raw), "offset:"))
+		}
+		if err != nil || !strings.HasPrefix(string(raw), "offset:") || start < 0 || start > total {
+			return 0, 0, "", fmt.Errorf("invalid cursor %q. Use the next_cursor value of the previous response, or leave cursor out to start at the first page", cursor)
+		}
+	}
+	end := start + limit
+	if end >= total {
+		return start, total, "", nil
+	}
+	return start, end, base64.RawURLEncoding.EncodeToString([]byte("offset:" + strconv.Itoa(end))), nil
+}
+
+// pageMessage describes which part of a paged list a response contains.
+func pageMessage(what string, start, end, total int, next string) string {
+	if next == "" && start == 0 {
+		return fmt.Sprintf("All %d %s.", total, what)
+	}
+	msg := fmt.Sprintf("%s %d to %d of %d.", what, start+1, end, total)
+	if next != "" {
+		msg += " Call again with cursor set to next_cursor for the next page."
+	}
+	return msg
+}
+
+// tagValue returns the value of a DICOM tag stored for a series, or "".
+func tagValue(series SeriesInfo, t tag.Tag) string {
+	for _, a := range series.All {
+		if a.Tag == t {
+			return strings.Join(a.Value, ",")
+		}
+	}
+	return ""
+}
+
+func studyDateOf(series SeriesInfo) string {
+	for _, a := range series.All {
+		if a.Tag == tag.StudyDate {
+			studyDate := strings.Join(a.Value, ",")
+			if t, err := time.Parse("20060102", studyDate); err == nil {
+				return t.Format("2006/01/02")
+			}
+			return studyDate
+		}
+	}
+	return ""
 }
 
 func dataListSeries(ctx context.Context, req *mcp.CallToolRequest, args *argsSeries) (*mcp.CallToolResult, *resultSeriesInfo, error) {
 	start := time.Now()
-	var err error
-	if input_dir, err = getInputDir(ctx, req.Session); err != nil {
-		return nil, &resultSeriesInfo{Message: "Error could not get ror directory."}, err
-	}
-	// make the config
-	dir_path := input_dir + "/.ror/config"
-	config, err := readConfig(dir_path)
+	input_dir, config, err := openProject(req.Session, true)
 	if err != nil {
-		return nil, &resultSeriesInfo{Message: "Error could not read config file from ror directory."}, err
-	}
-
-	if len(config.Data.DataInfo) == 0 {
-		return nil, &resultSeriesInfo{Message: "No data loaded, please add data first using the add/data tool."}, nil
+		return nil, nil, err
 	}
 
 	// Create a map of requested study UIDs for fast lookup
@@ -1770,48 +1576,70 @@ func dataListSeries(ctx context.Context, req *mcp.CallToolRequest, args *argsSer
 		requestMap[uid] = true
 	}
 
-	var series map[string]seriesOutput = make(map[string]seriesOutput)
-
-	for key, element := range config.Data.DataInfo { // study
-		// If specific studies were requested, check if this study is in the list
-		if len(args.StudyInstanceUIDs) > 0 {
-			if !requestMap[key] {
-				continue
-			}
+	// Collect the matching series and sort them the way a reader browses the data:
+	// by patient, the patient's studies in time order, and the series of a study in
+	// acquisition order (SeriesNumber). The UIDs only break ties so that the order,
+	// and with it the paging, is deterministic.
+	type ref struct {
+		study, series, patient, studyDateTime string
+		seriesNumber                          int
+	}
+	refs := make([]ref, 0)
+	for study, element := range config.Data.DataInfo {
+		if len(requestMap) > 0 && !requestMap[study] {
+			continue
 		}
-
-		for key2, element2 := range element { // series
-			studyDate := ""
-			for _, a := range element2.All {
-				t := tag.StudyDate
-				if a.Tag == t {
-					studyDate = strings.Join(a.Value, ",")
-					layout := "20060102"
-					t, err := time.Parse(layout, studyDate)
-					if err == nil {
-						studyDate = t.Format("2006/01/02")
-					}
-					break
-				}
-			}
-
-			series[key2] = seriesOutput{
-				PatientID:         element2.PatientID,
-				PatientName:       element2.PatientName,
-				StudyDate:         studyDate,
-				SeriesDescription: element2.SeriesDescription,
-				Modality:          element2.Modality,
-				NumberOfImages:    element2.NumImages,
-				StudyInstanceUID:  key,
-				SeriesInstanceUID: key2,
-			}
+		for series, info := range element {
+			refs = append(refs, ref{
+				study:         study,
+				series:        series,
+				patient:       patientLabel(info.PatientID, info.PatientName),
+				studyDateTime: tagValue(info, tag.StudyDate) + tagValue(info, tag.StudyTime), // YYYYMMDDHHMMSS sorts as text
+				seriesNumber:  info.SeriesNumber,
+			})
 		}
+	}
+	sort.Slice(refs, func(i, j int) bool {
+		a, b := refs[i], refs[j]
+		switch {
+		case a.patient != b.patient:
+			return a.patient < b.patient
+		case a.studyDateTime != b.studyDateTime:
+			return a.studyDateTime < b.studyDateTime
+		case a.study != b.study:
+			return a.study < b.study
+		case a.seriesNumber != b.seriesNumber:
+			return a.seriesNumber < b.seriesNumber
+		}
+		return a.series < b.series
+	})
+
+	from, to, next, err := pageBounds(args.Cursor, args.Limit, seriesPageDefault, seriesPageMax, len(refs))
+	if err != nil {
+		return nil, nil, err
+	}
+	series := make([]seriesOutput, 0, to-from)
+	for _, r := range refs[from:to] {
+		element2 := config.Data.DataInfo[r.study][r.series]
+		series = append(series, seriesOutput{
+			PatientID:         element2.PatientID,
+			PatientName:       element2.PatientName,
+			StudyDate:         studyDateOf(element2),
+			SeriesNumber:      element2.SeriesNumber,
+			SeriesDescription: element2.SeriesDescription,
+			Modality:          element2.Modality,
+			NumberOfImages:    element2.NumImages,
+			StudyInstanceUID:  r.study,
+			SeriesInstanceUID: r.series,
+		})
 	}
 	elapsed := time.Since(start).Milliseconds()
 	return nil, &resultSeriesInfo{
-		Message:           "Series information as DICOM tag and value from data path " + config.Data.Path,
+		Message:           pageMessage("series", from, to, len(refs), next) + " Data path: " + config.Data.Path,
 		Series:            series,
-		TotalRecordsFound: len(series),
+		TotalRecordsFound: len(refs),
+		Returned:          len(series),
+		NextCursor:        next,
 		ProcessingTimeMs:  elapsed,
 		DataSourcePath:    input_dir,
 	}, nil
@@ -1819,7 +1647,9 @@ func dataListSeries(ctx context.Context, req *mcp.CallToolRequest, args *argsSer
 
 type argsTagsList struct {
 	SeriesInstanceUIDs []string `json:"series_instance_uids" jsonschema:"list of series instance UIDs to get tags for"`
-	Subset             string   `json:"subset" jsonschema:"subset of tags to return: 'all', 'patient level', 'study level', 'scanner', or 'scan parameter'"`
+	Subset             string   `json:"subset,omitempty" jsonschema:"subset of tags to return: 'all', 'patient level', 'study level', 'scanner', or 'scan parameter'"`
+	Limit              int      `json:"limit,omitempty"`
+	Cursor             string   `json:"cursor,omitempty"`
 }
 
 type TagsBySeriesUID struct {
@@ -1829,8 +1659,11 @@ type TagsBySeriesUID struct {
 
 type resultTagsBySeriesUID struct {
 	Message           string            `json:"message" jsonschema:"the message to convey"`
-	Data              []TagsBySeriesUID `json:"data" jsonschema:"tags grouped by series instance UID"`
+	Data              []TagsBySeriesUID `json:"data,omitempty" jsonschema:"tags grouped by series instance UID"`
+	NotFound          []string          `json:"not_found,omitempty"`
 	TotalRecordsFound int               `json:"total_records_found" jsonschema:"total number of records found"`
+	Returned          int               `json:"returned"`
+	NextCursor        string            `json:"next_cursor,omitempty"`
 	ProcessingTimeMs  int64             `json:"processing_time_ms" jsonschema:"time taken to process the request in milliseconds"`
 	DataSourcePath    string            `json:"data_source_path" jsonschema:"path to the data source"`
 }
@@ -1924,197 +1757,86 @@ func shouldIncludeTag(tagStr string, subset string) bool {
 
 func dataListTags(ctx context.Context, req *mcp.CallToolRequest, args *argsTagsList) (*mcp.CallToolResult, *resultTagsBySeriesUID, error) {
 	start := time.Now()
-	var err error
-	if input_dir, err = getInputDir(ctx, req.Session); err != nil {
-		return nil, &resultTagsBySeriesUID{Message: "Error could not get ror directory."}, err
-	}
-	// make the config
-	dir_path := input_dir + "/.ror/config"
-	config, err := readConfig(dir_path)
+	input_dir, config, err := openProject(req.Session, true)
 	if err != nil {
-		return nil, &resultTagsBySeriesUID{Message: "Error could not read config file from ror directory."}, err
-	}
-
-	if len(config.Data.DataInfo) == 0 {
-		return nil, &resultTagsBySeriesUID{Message: "No data loaded, please add data first using the add/data tool."}, nil
+		return nil, nil, err
 	}
 
 	if len(args.SeriesInstanceUIDs) == 0 {
-		return nil, &resultTagsBySeriesUID{Message: "Please provide at least one series instance UID."}, nil
+		return nil, nil, errors.New("provide at least one SeriesInstanceUID in series_instance_uids. Use get_series_info to list the available series")
 	}
 
-	// Create a map of requested UIDs for fast lookup
-	requestMap := make(map[string]bool)
+	// where is each series stored (a SeriesInstanceUID could appear in more than one study)
+	studiesOf := make(map[string][]string)
+	for study, element := range config.Data.DataInfo {
+		for series := range element {
+			studiesOf[series] = append(studiesOf[series], study)
+		}
+	}
+	// the requested series in request order, without duplicates
+	type ref struct{ study, series string }
+	refs := make([]ref, 0)
+	notFound := make([]string, 0)
+	seen := make(map[string]bool)
 	for _, uid := range args.SeriesInstanceUIDs {
-		requestMap[uid] = true
+		if seen[uid] {
+			continue
+		}
+		seen[uid] = true
+		studies := studiesOf[uid]
+		if len(studies) == 0 {
+			notFound = append(notFound, uid)
+			continue
+		}
+		sort.Strings(studies)
+		for _, study := range studies {
+			refs = append(refs, ref{study, uid})
+		}
+	}
+	if len(refs) == 0 {
+		return nil, nil, errors.New("none of the requested series instance UIDs were found in the loaded data. Make sure you provide SeriesInstanceUIDs, not StudyInstanceUIDs. Use get_series_info to list the available series")
 	}
 
-	// the returned data grouped by series instance UID
-	var resultData []TagsBySeriesUID = make([]TagsBySeriesUID, 0)
-
-	for _, element := range config.Data.DataInfo { // study
-		for key2, element2 := range element { // series
-			// Check if this series UID is in the requested list
-			if !requestMap[key2] {
+	from, to, next, err := pageBounds(args.Cursor, args.Limit, tagsPageDefault, tagsPageMax, len(refs))
+	if err != nil {
+		return nil, nil, err
+	}
+	resultData := make([]TagsBySeriesUID, 0, to-from)
+	for _, r := range refs[from:to] {
+		tags := make([]TagInfo, 0)
+		for _, a := range config.Data.DataInfo[r.study][r.series].All {
+			tagStr := fmt.Sprintf("%#04x%04x", a.Tag.Group, a.Tag.Element)
+			// Check if this tag should be included based on subset filter
+			if !shouldIncludeTag(tagStr, args.Subset) {
 				continue
 			}
-
-			var tags []TagInfo = make([]TagInfo, 0)
-			for _, a := range element2.All {
-				tagStr := fmt.Sprintf("%#04x%04x", a.Tag.Group, a.Tag.Element)
-				// Check if this tag should be included based on subset filter
-				if !shouldIncludeTag(tagStr, args.Subset) {
-					continue
-				}
-				tags = append(tags, TagInfo{
-					Group:   fmt.Sprintf("%#04x", a.Tag.Group),
-					Element: fmt.Sprintf("%#04x", a.Tag.Element),
-					Value:   strings.Join(a.Value, ","),
-					VR:      a.Type,
-				})
+			name := ""
+			if info, err := tag.Find(a.Tag); err == nil {
+				name = info.Keyword
 			}
-
-			resultData = append(resultData, TagsBySeriesUID{
-				SeriesInstanceUID: key2,
-				Tags:              tags,
+			tags = append(tags, TagInfo{
+				Group:   fmt.Sprintf("%#04x", a.Tag.Group),
+				Element: fmt.Sprintf("%#04x", a.Tag.Element),
+				Name:    name,
+				Value:   strings.Join(a.Value, ","),
+				VR:      a.Type,
 			})
 		}
-	}
-	if len(resultData) == 0 {
-		return nil, &resultTagsBySeriesUID{Message: "No matching series instance UIDs found in the loaded data. Make sure you provde a series and not a study instance uid instead."}, nil
+		resultData = append(resultData, TagsBySeriesUID{SeriesInstanceUID: r.series, Tags: tags})
 	}
 
+	msg := pageMessage("series", from, to, len(refs), next) + " Each series contains tags with group, element, name, value type and value. Data path: " + config.Data.Path
+	if len(notFound) > 0 {
+		msg += fmt.Sprintf(". %d requested series were not found (see not_found)", len(notFound))
+	}
 	elapsed := time.Since(start).Milliseconds()
 	return nil, &resultTagsBySeriesUID{
-		Message: "Tag information from data path " + config.Data.Path +
-			". Each series contains tags with group, element, value type and value.",
+		Message:           msg,
 		Data:              resultData,
-		TotalRecordsFound: len(resultData),
-		ProcessingTimeMs:  elapsed,
-		DataSourcePath:    input_dir,
-	}, nil
-}
-
-func dataInfoTool(ctx context.Context, req *mcp.CallToolRequest, args *argsData) (*mcp.CallToolResult, *resultDataInfo, error) {
-	start := time.Now()
-	// find out if there is data, if there is no ror folder produce an error
-	var err error
-	if input_dir, err = getInputDir(ctx, req.Session); err != nil {
-		return nil, &resultDataInfo{Message: "Error, could not find this ror directory."}, err
-	}
-	// make the config
-	dir_path := input_dir + "/.ror/config"
-	config, err := readConfig(dir_path)
-	if err != nil {
-		return nil, &resultDataInfo{Message: "Error, could not read config file from ror directory. Create a working folder and add some data first."}, err
-	}
-
-	if len(config.Data.DataInfo) == 0 {
-		return nil, &resultDataInfo{Message: "Error, no data loaded, please add data first using the add/data tool."}, nil
-	}
-
-	data := ""
-	if args.Patient != "" {
-		var participantsMap map[string]bool = make(map[string]bool)
-		for _, element := range config.Data.DataInfo {
-			for _, element2 := range element {
-				name := element2.PatientID
-				if element2.PatientName != "" && element2.PatientName != name {
-					name = name + "-" + element2.PatientName
-				}
-				participantsMap[name] = true
-			}
-		}
-		var participantFound bool = false
-		var participantFoundName string = ""
-		var participants []string = make([]string, 0, len(participantsMap))
-		for k := range participantsMap {
-			participants = append(participants, k)
-			if k == args.Patient {
-				participantFound = true
-				participantFoundName = k
-			} else if strings.Contains(strings.ToLower(k), strings.ToLower(args.Patient)) {
-				participantFound = true
-				participantFoundName = k
-			}
-		}
-		if !participantFound {
-			return nil, &resultDataInfo{Message: "Participant not found, here is the list of known participant ids: " + strings.Join(participants, ", ")}, nil
-		}
-		data += fmt.Sprintf("Found patient %s in the loaded data.\n", args.Patient)
-		// create the list of studies for that patient
-		for key, element := range config.Data.DataInfo {
-			for key2, element2 := range element {
-				name := element2.PatientID
-				if element2.PatientName != "" && element2.PatientName != name {
-					name = name + "-" + element2.PatientName
-				}
-				studyDate := ""
-				for _, a := range element2.All {
-					t := tag.StudyDate
-					if a.Tag == t {
-						studyDate = strings.Join(a.Value, ",")
-						layout := "20060102"
-						t, err := time.Parse(layout, studyDate)
-						if err == nil {
-							studyDate = t.Format("2006/01/02")
-						}
-						break
-					}
-				}
-				if name == participantFoundName {
-					data += fmt.Sprintf("Study %s (Date: %s) Series %s: %d images\n", key, studyDate, key2, element2.NumImages)
-				}
-			}
-		}
-	} else if args.Study != "" {
-		data += fmt.Sprintf("Listing information for study %s\n", args.Study)
-		for key, element := range config.Data.DataInfo { // study
-			for key2, element2 := range element { // series
-				name := element2.PatientID
-				if element2.PatientName != "" && element2.PatientName != name {
-					name = name + "-" + element2.PatientName
-				}
-				studyDate := ""
-				for _, a := range element2.All {
-					t := tag.StudyDate
-					if a.Tag == t {
-						studyDate = strings.Join(a.Value, ",")
-						layout := "20060102"
-						t, err := time.Parse(layout, studyDate)
-						if err == nil {
-							studyDate = t.Format("2006/01/02")
-						}
-						break
-					}
-				}
-				if key == args.Study {
-					data += fmt.Sprintf("Patient: %s, Study %s (Date: %s) Series %s: %d images\n", name, key, studyDate, key2, element2.NumImages)
-				}
-			}
-		}
-	} else if args.Series != "" {
-		data += fmt.Sprintf("Listing information for series %s\n", args.Series)
-		for _, element := range config.Data.DataInfo { // study
-			for key2, element2 := range element { // series
-				if key2 != args.Series {
-					continue
-				}
-				for _, a := range element2.All {
-					data += fmt.Sprintf("Tag: (0x%04x,0x%04x) Value: %s\n", a.Tag.Group, a.Tag.Element, strings.Join(a.Value, ","))
-				}
-			}
-		}
-	} else {
-		data = getDetailedStatusInfo(config)
-	}
-
-	elapsed := time.Since(start).Milliseconds()
-	// return that we cleared out the data cache, return the current number of dataset as well
-	return nil, &resultDataInfo{
-		Message:           "Here the info loaded from the data path " + config.Data.Path,
-		Data:              data, // shouldn't this be structured information instead?
-		TotalRecordsFound: 1,    // since it's a single data response
+		NotFound:          notFound,
+		TotalRecordsFound: len(refs),
+		Returned:          len(resultData),
+		NextCursor:        next,
 		ProcessingTimeMs:  elapsed,
 		DataSourcePath:    input_dir,
 	}, nil
@@ -2122,17 +1844,9 @@ func dataInfoTool(ctx context.Context, req *mcp.CallToolRequest, args *argsData)
 
 func addDataCacheTool(ctx context.Context, req *mcp.CallToolRequest, args *argsPath) (*mcp.CallToolResult, *resultDataCache, error) {
 	start := time.Now()
-	// ask the user for the directory of the data to add
-	// find out if there is data, if there is no ror folder produce an error
-	var err error
-	if input_dir, err = getInputDir(ctx, req.Session); err != nil {
-		return nil, &resultDataCache{Message: "Error could not get ror directory."}, err
-	}
-	// make the config
-	dir_path := input_dir + "/.ror/config"
-	config, err := readConfig(dir_path)
+	input_dir, config, err := openProject(req.Session, false)
 	if err != nil {
-		return nil, &resultDataCache{Message: "Error could not read config file from ror directory."}, err
+		return nil, nil, err
 	}
 
 	// The following will take a while... should we report back of our progress?
@@ -2140,42 +1854,37 @@ func addDataCacheTool(ctx context.Context, req *mcp.CallToolRequest, args *argsP
 	// Check if the path exists and is a directory
 	if info, err := os.Stat(config.Data.Path); os.IsNotExist(err) || !info.IsDir() {
 		config.Data.Path = ""
-		return nil, &resultDataCache{Message: "Error, the provided path does not exist or is not a directory."}, err
+		return nil, nil, fmt.Errorf("the data path %q does not exist or is not a directory", args.Path)
 	}
 
 	studies, err := dataSets(config, config.Data.DataInfo, func(counter int, nonDICOM int, numStudies int, numSeries int) {
-		//fmt.Printf("Processed %d DICOM files so far...\n", counter)
-
-		if req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{
-			ProgressToken: req.Params.GetProgressToken(),
-			Progress:      float64(counter),
-			Total:         0,
-			Message:       fmt.Sprintf("Imported %d files (%d non-DICOM skipped, %d studies, %d series)", counter, nonDICOM, numStudies, numSeries),
-		}) != nil {
-			// cannot notify progress
-			fmt.Println("Could not notify progress")
-		}
-	}) // TODO: can we make this create no output on stdout?
-	check(err)
+		notifyProgress(ctx, req, float64(counter), 0,
+			fmt.Sprintf("Imported %d files (%d non-DICOM skipped, %d studies, %d series)", counter, nonDICOM, numStudies, numSeries))
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("importing DICOM data from %s failed: %w", args.Path, err)
+	}
 	if app != nil {
 		app.Stop()
 	}
 	if len(studies) == 0 {
-		return nil, &resultDataCache{Message: "Error we did not find any DICOM files in the folder specified."}, err
-		// fmt.Println("We did not find any DICOM files in the folder you provided. Please check if the files are available, un-compress any zip files to make the accessible to this tool.")
+		return nil, nil, fmt.Errorf("no DICOM files were found in %s. Check the path and uncompress any zip archives first", args.Path)
 	}
 
-	// update the config file now - the above dataSets can take a long time!
-	config, err = readConfig(dir_path)
+	// update the config file now - the above dataSets can take a long time and other
+	// tools may have changed the config in the meantime (this tool runs without mcpToolMu).
+	mcpToolMu.Lock()
+	config, err = readConfig(filepath.Join(input_dir, ".ror", "config"))
 	if err != nil {
-		//exitGracefully(errors.New(errorConfigFile))
+		mcpToolMu.Unlock()
+		return nil, nil, fmt.Errorf("could not re-read the ror configuration after importing: %v", err)
 	}
 	config.Data.DataInfo = studies
 	config.Data.Path = args.Path
-
-	// this will use input_dir to write
-	if !config.writeConfig() {
-		return nil, &resultDataCache{Message: "Error could not write config file into ror directory."}, err
+	ok := config.writeConfig()
+	mcpToolMu.Unlock()
+	if !ok {
+		return nil, nil, errWriteConfig
 	}
 	numSeries := 0
 	for _, v := range studies {
@@ -2190,7 +1899,7 @@ func addDataCacheTool(ctx context.Context, req *mcp.CallToolRequest, args *argsP
 	var participants map[string]bool = make(map[string]bool)
 	for _, v := range studies {
 		for _, vv := range v {
-			participants[fmt.Sprintf("%s%s", vv.PatientID, vv.PatientName)] = true
+			participants[patientKey(vv.PatientID, vv.PatientName)] = true
 		}
 	}
 	numParticipants := len(participants)
@@ -2209,155 +1918,53 @@ func addDataCacheTool(ctx context.Context, req *mcp.CallToolRequest, args *argsP
 	}, nil
 }
 
-// structuredTool returns a structured result.
-func structuredTool(ctx context.Context, req *mcp.CallToolRequest, args *args) (*mcp.CallToolResult, *result, error) {
-	return nil, &result{Message: "Hi " + args.Name}, nil
-}
-
-// rorTool returns a structured result.
-func rorTool(ctx context.Context, req *mcp.CallToolRequest, args *args) (*mcp.CallToolResult, *result, error) {
-	resources, err := fillInEmbeddedResources(ctx, req.Session)
-	if err != nil {
-		return &mcp.CallToolResult{
-			Content: []mcp.Content{
-				&mcp.TextContent{Text: fmt.Sprintf("Error, could not fill in the resource information, %v", err)},
-			},
-		}, &result{Message: "ROR is a tool to create workflows for the research PACS"}, nil
-	}
-	jsonContent, err := json.Marshal(resources)
+func rootsListTool(ctx context.Context, req *mcp.CallToolRequest, _ NoInput) (*mcp.CallToolResult, *argsListTool, error) {
+	dir, err := getInputDir(ctx, req.Session)
 	if err != nil {
 		return nil, nil, err
 	}
-	return &mcp.CallToolResult{
-		Content: []mcp.Content{
-			&mcp.TextContent{Text: string(jsonContent)},
-		},
-	}, &result{Message: "ROR is a tool to create workflows for the research PACS"}, nil
-}
-
-func pingingTool(ctx context.Context, req *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
-	if err := req.Session.Ping(ctx, nil); err != nil {
-		return nil, nil, fmt.Errorf("ping failed")
-	}
-	return nil, nil, nil
-}
-
-func loggingTool(ctx context.Context, req *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
-	if err := req.Session.Log(ctx, &mcp.LoggingMessageParams{
-		Data:  "something happened!",
-		Level: "error",
-	}); err != nil {
-		return nil, nil, fmt.Errorf("log failed")
-	}
-	return nil, nil, nil
-}
-
-func rootsListTool(ctx context.Context, req *mcp.CallToolRequest, _ NoInput) (*mcp.CallToolResult, *argsListTool, error) {
-	res, err := req.Session.ListRoots(ctx, nil)
-	if err != nil {
-		if input_dir != "" {
-			return nil, &argsListTool{
-				Roots: []nameUriPair{
-					{Name: "RootFolder", Uri: "file://" + input_dir},
-				},
-			}, nil
-			/*return &mcp.CallToolResult{
-				Content: []mcp.Content{
-					&mcp.TextContent{Text: `{"roots":[{"name":"RootFolder","uri":"file://` + input_dir + `"}]}`}, // do we need to add file:// ?
-				},
-			}, nil, nil */
-		}
-		return nil, nil, fmt.Errorf("listing roots failed: %v", err)
-	}
-	var roots []nameUriPair
-	for _, r := range res.Roots {
-		roots = append(roots, nameUriPair{Name: r.Name, Uri: r.URI})
-	}
-	//jsonContent, err := json.Marshal(map[string]any{"roots": roots})
-	//if err != nil {
-	//	return nil, nil, fmt.Errorf("could not marshal roots: %v", err)
-	//}
 	return nil, &argsListTool{
-		Roots: roots,
+		Roots: []nameUriPair{{Name: "CurrentProjectFolder", Uri: "file://" + dir}},
 	}, nil
 }
 
-func rootsTool(ctx context.Context, req *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
-	res, err := req.Session.ListRoots(ctx, nil)
-	if err != nil {
-		if input_dir != "" {
-			return &mcp.CallToolResult{
-				Content: []mcp.Content{
-					// fallback to a structured JSON response with the configured input dir
-					&mcp.TextContent{Text: `{"roots":[{"name":"RootFolder","uri":"file://` + input_dir + `"}]}`}, // do we need to add file:// ?
-				},
-			}, nil, nil
-		}
-		return nil, nil, fmt.Errorf("listing roots failed: %v", err)
-	}
-	// construct a structured response matching the OutputSchema: { "roots": [ { "name": ..., "uri": ... }, ... ] }
-	var roots []map[string]string
-	for _, r := range res.Roots {
-		roots = append(roots, map[string]string{"name": r.Name, "uri": r.URI})
-	}
-	jsonContent, err := json.Marshal(map[string]any{"roots": roots})
-	if err != nil {
-		return nil, nil, fmt.Errorf("could not marshal roots: %v", err)
-	}
-	return &mcp.CallToolResult{
-		Content: []mcp.Content{
-			&mcp.TextContent{Text: string(jsonContent)},
-		},
-	}, nil, nil
-}
-
-func samplingTool(ctx context.Context, req *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
-	res, err := req.Session.CreateMessage(ctx, new(mcp.CreateMessageParams))
-	if err != nil {
-		return nil, nil, fmt.Errorf("sampling failed: %v", err)
-	}
-	return &mcp.CallToolResult{
-		Content: []mcp.Content{
-			res.Content,
-		},
-	}, nil, nil
-}
-
-func elicitingTool(ctx context.Context, req *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
-	res, err := req.Session.Elicit(ctx, &mcp.ElicitParams{
-		Message: "provide a random string",
-		RequestedSchema: &jsonschema.Schema{
-			Type: "object",
-			Properties: map[string]*jsonschema.Schema{
-				"random": {Type: "string"},
-			},
-		},
-	})
-	if err != nil {
-		return nil, nil, fmt.Errorf("eliciting failed: %v", err)
-	}
-	return &mcp.CallToolResult{
-		Content: []mcp.Content{
-			&mcp.TextContent{Text: res.Content["random"].(string)},
-		},
-	}, nil, nil
-}
-
+// complete offers directory completions for prompt arguments that take a folder.
 func complete(ctx context.Context, req *mcp.CompleteRequest) (*mcp.CompleteResult, error) {
-	var suggestions []string
-	switch req.Params.Ref.Type {
-	case "ref/prompt":
-		suggestions = []string{"ror init", "ror trigger", "ror config", "ror status", "ror mcp"}
-	case "ref/resource":
-		suggestions = []string{"numstudies", "numseries", "numimages", "numparticipants"}
-	default:
-		return nil, fmt.Errorf("unrecognized content type %s", req.Params.Ref.Type)
+	values := []string{}
+	if req.Params.Ref != nil && req.Params.Ref.Type == "ref/prompt" {
+		switch req.Params.Argument.Name {
+		case "directory", "work_folder":
+			values = completeDirectory(req.Params.Argument.Value, sessionDir(req.Session))
+		}
 	}
-
+	const maxValues = 100 // limit of the MCP specification
+	hasMore := len(values) > maxValues
+	if hasMore {
+		values = values[:maxValues]
+	}
 	return &mcp.CompleteResult{
-		Completion: mcp.CompletionResultDetails{
-			Total:  len(suggestions),
-			Values: suggestions,
-		},
+		Completion: mcp.CompletionResultDetails{Values: values, Total: len(values), HasMore: hasMore},
 	}, nil
+}
+
+// completeDirectory lists the directories that start with prefix.
+func completeDirectory(prefix string, base_dir string) []string {
+	dir, base := filepath.Split(prefix)
+	readDir := dir
+	if readDir == "" {
+		readDir = base_dir
+	}
+	entries, err := os.ReadDir(readDir)
+	if err != nil {
+		return []string{}
+	}
+	values := []string{}
+	for _, e := range entries {
+		name := e.Name()
+		if !e.IsDir() || !strings.HasPrefix(name, base) || (strings.HasPrefix(name, ".") && !strings.HasPrefix(base, ".")) {
+			continue
+		}
+		values = append(values, dir+name+string(filepath.Separator))
+	}
+	return values
 }

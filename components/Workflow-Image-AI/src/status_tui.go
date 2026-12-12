@@ -109,7 +109,7 @@ func (statusTUI *StatusTUI) Init() {
 		if err != nil {
 			continue
 		}
-		node := tview.NewTreeNode(fmt.Sprintf("%d/%d %s-%s [yellow]%s", idx+1, len(selected), firstSeries.PatientID, firstSeries.PatientName, firstSeries.StudyDescription)).
+		node := tview.NewTreeNode(fmt.Sprintf("%d/%d %s [yellow]%s", idx+1, len(selected), patientLabel(firstSeries.PatientID, firstSeries.PatientName), firstSeries.StudyDescription)).
 			SetSelectable(false)
 		root.AddChild(node)
 		s := "s"
