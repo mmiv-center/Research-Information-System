@@ -218,6 +218,11 @@ func TestSeriesTags(t *testing.T) {
 	if res.IsError || !strings.Contains(text(res), `"name":"Modality"`) {
 		t.Errorf("expected tag names, got %s", text(res))
 	}
+	// names are DICOM keywords, not the display names ("Study Date")
+	res = callTool(t, cs, "get_series_tags", map[string]any{"series_instance_uids": []string{"1.2.3.1.1"}, "subset": "all"})
+	if !strings.Contains(text(res), `"name":"StudyDate"`) || strings.Contains(text(res), `"Study Date"`) {
+		t.Errorf("expected keyword StudyDate, got %s", text(res))
+	}
 }
 
 func TestGetStudyInfoNameOptional(t *testing.T) {
