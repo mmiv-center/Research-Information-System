@@ -268,8 +268,9 @@ func newMCPServer() *mcp.Server {
 	mcp.AddTool[*argsPath, *resultDataCache](server, &mcp.Tool{
 		Name:        "project_add_data",
 		Annotations: toolAnnotation["project_add_data"],
-		Description: "Add a new data folder with DICOM series, studies and patients. Adding data will require ror to parse the whole directory which takes some time. " +
-			"Wait for this operation to finish before querying the resources again.",
+		Description: "Add a new data folder with DICOM series, studies and patients. Adding data will " +
+			"require ror to parse the whole directory which takes some time. Progress notifications are " +
+			"generated. Wait for this operation to finish before querying the resources again.",
 		InputSchema: &jsonschema.Schema{
 			Type: "object",
 			Properties: map[string]*jsonschema.Schema{
@@ -1267,6 +1268,7 @@ func projectTool(ctx context.Context, req *mcp.CallToolRequest, args *argsProjec
 		note = " (the folder was created)"
 	}
 	return nil, &result{Message: "Created a new ror project in " + dir + note + ", it is now the current project of this connection. Next, import DICOM data with project_add_data. " +
+		"Ignore the .ror/config (zip-)file. Its the ror internal memory and should only be queried or changed by ror. " +
 		"To build a workflow change the files entrypoint.sh, stub.py and .ror/virt/Dockerfile to implement your solution. Ensure that generated DICOM images contain stable UIDs, e.g. same uid is generated when run more than once for the same version of your AI. Ensure that you fill or keep DICOM tag 'InstitutionName' (name of your project). Build the docker container using 'docker build -t <image_name> -f .ror/virt/Dockerfile .'. In file 'select.statement' fill in your select statement, the name of your image and tag. Export your build images using 'docker save <image_name> | pigz > <output_file>.tar.gz' and provide this file together with the select.statement file for PACS integration."}, nil
 }
 
@@ -1336,9 +1338,16 @@ func selectResult(a AST, data map[string]map[string]SeriesInfo, message string) 
 }
 
 func suggestSelectStatementTool(ctx context.Context, req *mcp.CallToolRequest, input NoInput) (*mcp.CallToolResult, *argsSelect, error) {
-	_, config, err := openProject(req.Session, true)
+	_, config, err := openProject(req.Session, false)
 	if err != nil {
 		return nil, nil, err
+	}
+	if len(config.Data.DataInfo) == 0 {
+		// without data we can only offer a generic starting point
+		return nil, &argsSelect{
+			Message: "No data loaded. This is a generic example statement, a better select statement can be suggested after example data was added with project_add_data.",
+			Select:  "Select series from study where series named \"volumeA\" has Modality regexp \"(MR|CT|US)\"",
+		}, nil
 	}
 	const seed = "Select series from series where series has Modality containing MR"
 	start, err := parseSelect(seed)
@@ -1363,7 +1372,7 @@ func validateSelectStatementTool(ctx context.Context, req *mcp.CallToolRequest, 
 	a, err := parseSelect(args.Select)
 	if err != nil {
 		// an invalid statement is a valid answer for this tool, report it as a result
-		return nil, &argsSelect{Message: "Error, " + err.Error(), MatchCount: -1}, nil
+		return nil, &argsSelect{Message: "Error, " + err.Error(), MatchCount: 0, Complains: []string{"Error parsing select statement"}}, nil
 	}
 	return nil, selectResult(a, config.Data.DataInfo, "Success parsing the select statement (not saved)"), nil
 }
@@ -1462,6 +1471,7 @@ func dataListStudies(ctx context.Context, req *mcp.CallToolRequest, args *args) 
 					break
 				}
 			}
+			// user may provide the name of a patient to filter the results
 			if args.Name != "" {
 				if !strings.Contains(name, args.Name) {
 					continue
@@ -1473,11 +1483,24 @@ func dataListStudies(ctx context.Context, req *mcp.CallToolRequest, args *args) 
 				StudyDate:        studyDate,
 				StudyDescription: element2.StudyDescription,
 			}
+			// we can break here because we already found a study that matches, no sense in iterating more over series in that study
 			break
 			// data += fmt.Sprintf("Patient: %s, Study %s (Date: %s) Series %s: %d images\n", name, key, studyDate, key2, element2.NumImages)
 		}
+
 	}
 	elapsed := time.Since(start).Milliseconds()
+
+	if len(studyAndDate) == 0 && args.Name != "" {
+		return nil, &resultStudies{
+			Message:           "No studies found for the specified patient name (or patient id).",
+			Studies:           studyAndDate,
+			TotalRecordsFound: len(studyAndDate),
+			ProcessingTimeMs:  elapsed,
+			DataSourcePath:    input_dir,
+		}, nil
+	}
+
 	return nil, &resultStudies{
 		Message:           "Mapping of StudyInstanceUIDs and their associated PatientID, PatientName, StudyDate and StudyDescription from data path " + config.Data.Path,
 		Studies:           studyAndDate,
@@ -1850,12 +1873,13 @@ func addDataCacheTool(ctx context.Context, req *mcp.CallToolRequest, args *argsP
 	}
 
 	// The following will take a while... should we report back of our progress?
-	config.Data.Path = string(args.Path)
+	var tmp_data_path string = string(args.Path)
 	// Check if the path exists and is a directory
-	if info, err := os.Stat(config.Data.Path); os.IsNotExist(err) || !info.IsDir() {
-		config.Data.Path = ""
+	if info, err := os.Stat(tmp_data_path); err != nil || !info.IsDir() {
 		return nil, nil, fmt.Errorf("the data path %q does not exist or is not a directory", args.Path)
 	}
+	// change the config value only if the above worked
+	config.Data.Path = tmp_data_path
 
 	studies, err := dataSets(config, config.Data.DataInfo, func(counter int, nonDICOM int, numStudies int, numSeries int) {
 		notifyProgress(ctx, req, float64(counter), 0,
@@ -1867,6 +1891,7 @@ func addDataCacheTool(ctx context.Context, req *mcp.CallToolRequest, args *argsP
 	if app != nil {
 		app.Stop()
 	}
+
 	if len(studies) == 0 {
 		return nil, nil, fmt.Errorf("no DICOM files were found in %s. Check the path and uncompress any zip archives first", args.Path)
 	}
@@ -1879,6 +1904,7 @@ func addDataCacheTool(ctx context.Context, req *mcp.CallToolRequest, args *argsP
 		mcpToolMu.Unlock()
 		return nil, nil, fmt.Errorf("could not re-read the ror configuration after importing: %v", err)
 	}
+	// TODO: should this add/merge to the existing DataInfo? What if we call the add/data tool multiple times with different data paths?
 	config.Data.DataInfo = studies
 	config.Data.Path = args.Path
 	ok := config.writeConfig()

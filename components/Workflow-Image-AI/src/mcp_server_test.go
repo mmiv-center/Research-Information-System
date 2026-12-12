@@ -140,8 +140,8 @@ func TestSuggestWithoutData(t *testing.T) {
 	cs := newTestSession(t, true)
 	callTool(t, cs, "project_clear_data", map[string]any{"confirm": true})
 	res := callTool(t, cs, "suggest_select_statement", nil)
-	if !res.IsError || !strings.Contains(text(res), "project_add_data") {
-		t.Errorf("expected a no-data error, got %s", text(res))
+	if res.IsError || !strings.Contains(text(res), "project_add_data") || structured(t, res)["select_statement"] == "" {
+		t.Errorf("expected a generic example statement, got %s", text(res))
 	}
 	assertAlive(t, cs)
 }
@@ -181,7 +181,7 @@ func TestSelectParseErrors(t *testing.T) {
 		t.Errorf("set: empty statement should be an error, got %s", text(res))
 	}
 	res = callTool(t, cs, "validate_select_statement", map[string]any{"select": "SELEKT garbage"})
-	if res.IsError || structured(t, res)["match_count"] != -1.0 || !strings.Contains(text(res), "parse error") {
+	if res.IsError || structured(t, res)["match_count"] != 0.0 || !strings.Contains(text(res), "parse error") || !strings.Contains(text(res), "Error parsing select statement") {
 		t.Errorf("validate: expected an invalid result, got %s", text(res))
 	}
 }
@@ -302,7 +302,8 @@ func TestConcurrentSelectValidation(t *testing.T) {
 				return
 			}
 			mc, _ := res.StructuredContent.(map[string]any)["match_count"].(float64)
-			if (i%2 == 0 && mc != 1) || (i%2 == 1 && mc != -1) {
+			invalid := strings.Contains(text(res), "Error parsing select statement")
+			if (i%2 == 0 && (mc != 1 || invalid)) || (i%2 == 1 && !invalid) {
 				errs <- fmt.Sprintf("request %d: unexpected result %s", i, text(res))
 			}
 		}(i)

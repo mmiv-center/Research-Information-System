@@ -31,6 +31,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -39,6 +40,7 @@ import (
 	"github.com/suyashkumar/dicom/pkg/tag"
 
 	"golang.org/x/image/draw"
+	"golang.org/x/term"
 	"golang.org/x/text/language"
 	"golang.org/x/text/message"
 
@@ -180,6 +182,7 @@ type AuthorInfo struct {
 type DataInfo struct {
 	Path     string
 	DataInfo map[string]map[string]SeriesInfo
+	Message  string
 }
 
 type Viewer struct {
@@ -253,25 +256,177 @@ type SeriesInfo struct {
 	SOPInstanceUIDs       []string
 }
 
+// patientIdentifier returns a single display string identifying the patient:
+// the PatientID when PatientName is empty or identical to it, otherwise
+// "PatientID-PatientName".
+// It is the same label as patientLabel (used where only id and name are at hand).
+func (info SeriesInfo) patientIdentifier() string {
+	return patientLabel(info.PatientID, info.PatientName)
+}
+
+// allTagAndValues extracts the tag/value pairs of a single dataset that make
+// up the "All" section of a SeriesInfo. Every element whose value
+// representation is not one of the large or binary ones (pixel data,
+// 16/32-bit lists) is converted to a TagAndValue with a guessed type
+// (numeric, categorical, time, datetime, uid).
+func allTagAndValues(dataset dicom.Dataset) []TagAndValue {
+	var all_dicom []*dicom.Element = make([]*dicom.Element, 0)
+	// we should clean out the larger elements based on VR
+	for i := 0; i < len(dataset.Elements); i++ {
+		if !(dataset.Elements[i].ValueRepresentation == tag.VRUInt16List ||
+			dataset.Elements[i].ValueRepresentation == tag.VRUInt32List ||
+			dataset.Elements[i].ValueRepresentation == tag.VRBytes ||
+			dataset.Elements[i].ValueRepresentation == tag.VRPixelData) {
+			all_dicom = append(all_dicom, dataset.Elements[i]) // append(all[:i], all[i+1:]...)
+		}
+	}
+	// now convert for the All secion
+	var all []TagAndValue = make([]TagAndValue, 0)
+	for i := 0; i < len(all_dicom); i++ {
+		var tav TagAndValue
+		tav.Tag.Element = all_dicom[i].Tag.Element
+		tav.Tag.Group = all_dicom[i].Tag.Group
+
+		// special treatments for known value representations
+		if all_dicom[i].RawValueRepresentation == "TM" {
+			tav.Value = all_dicom[i].Value.GetValue().([]string)
+			tav.Type = "time"
+			all = append(all, tav)
+			continue // do not check more
+		}
+
+		if all_dicom[i].RawValueRepresentation == "DT" {
+			tav.Value = all_dicom[i].Value.GetValue().([]string)
+			tav.Type = "datetime"
+			all = append(all, tav)
+			continue // do not check more
+		}
+
+		if all_dicom[i].RawValueRepresentation == "UI" {
+			tav.Value = all_dicom[i].Value.GetValue().([]string)
+			tav.Type = "uid"
+			all = append(all, tav)
+			continue // do not check more
+		}
+
+		switch all_dicom[i].Value.ValueType() {
+		case dicom.Strings:
+			//tav.Value = all_dicom[i].Value.GetValue().([]string)
+			//tav.Type = "categorical"
+			//all = append(all, tav)
+			// First try to parse as numeric if possible
+			strValues := all_dicom[i].Value.GetValue().([]string)
+			isNumeric := true
+
+			// Check if all values can be parsed as numbers
+			for _, val := range strValues {
+				// Skip empty strings
+				if val == "" {
+					continue
+				}
+
+				// Try to parse as float first (more general than int)
+				_, err := strconv.ParseFloat(val, 64)
+				if err != nil {
+					isNumeric = false
+					break
+				}
+			}
+
+			tav.Value = strValues
+			if isNumeric && len(strValues) > 0 {
+				// Convert to numeric representation for consistency
+				numericValues := make([]string, len(strValues))
+				for i, val := range strValues {
+					if val != "" {
+						// fval, _ := strconv.ParseFloat(val, 64)
+						// Format with reasonable precision
+						numericValues[i] = val // fmt.Sprintf("%.6g", fval) // %.6g handles both int and float nicely
+					} else {
+						numericValues[i] = ""
+					}
+				}
+				tav.Value = numericValues
+				tav.Type = "numeric"
+			} else {
+				tav.Type = "categorical"
+			}
+			all = append(all, tav)
+		case dicom.Ints:
+			tav.Value = []string{}
+			did := false
+			for _, v := range all_dicom[i].Value.GetValue().([]int) {
+				tav.Value = append(tav.Value, fmt.Sprintf("%d", v))
+				tav.Type = "numeric"
+				did = true
+			}
+			if did {
+				all = append(all, tav)
+			}
+		case dicom.Floats:
+			tav.Value = []string{}
+			did := false
+			for _, v := range all_dicom[i].Value.GetValue().([]float64) {
+				tav.Value = append(tav.Value, fmt.Sprintf("%f", v))
+				tav.Type = "numeric"
+				did = true
+			}
+			if did {
+				all = append(all, tav)
+			}
+		default:
+			// todo: handle sequences here
+			//fmt.Printf("Warning: we don't know that type yet %v\n", all_dicom[i].Value.ValueType())
+			// ...
+		}
+	}
+	return all
+}
+
+// cachedConfig stores a parsed config together with the modification
+// time of the file it was read from.
+type cachedConfig struct {
+	mtime  time.Time
+	config Config
+}
+
+// configCache caches parsed configs keyed by the cleaned file path so
+// that readConfig does not re-read and re-parse the file on disk unless
+// its modification time has changed since the last read.
+var configCache = struct {
+	sync.Mutex
+	entries map[string]cachedConfig
+}{
+	entries: make(map[string]cachedConfig),
+}
+
 // readConfig parses a provided config file as JSON.
 // It returns the parsed code as a marshaled structure.
+// Parsed configs are cached; the file on disk is only re-read and
+// re-parsed when its modification time changed since the last read.
 // @return
 func readConfig(path_string string) (Config, error) {
 	// todo: check directories up as well
-	if _, err := os.Stat(path_string); err != nil && os.IsNotExist(err) {
-		return Config{}, fmt.Errorf("file %s does not exist", path_string)
+	fileInfo, err := os.Stat(path_string)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return Config{}, fmt.Errorf("file %s does not exist", path_string)
+		}
+		return Config{}, err
 	}
 	// we need to check if the config file has the correct permissions,
 	// produce a warning if it does not!
-	if fileInfo, err := os.Stat(path_string); err == nil {
-		mode := fileInfo.Mode()
-		mode_str := mode.String()
-		if mode_str != "-rw-------" && runtime.GOOS != "windows" {
-			fmt.Println("Warning: Your config file is not secure. Change the permissions by 'chmod 0600 .ror/config'. Now: ", mode)
-		}
-	} else {
-		fmt.Println(err)
+	if mode_str := fileInfo.Mode().String(); mode_str != "-rw-------" && runtime.GOOS != "windows" {
+		fmt.Println("Warning: Your config file is not secure. Change the permissions by 'chmod 0600 .ror/config'. Now: ", fileInfo.Mode())
 	}
+
+	cacheKey := filepath.Clean(path_string)
+	configCache.Lock()
+	if entry, ok := configCache.entries[cacheKey]; ok && entry.mtime.Equal(fileInfo.ModTime()) {
+		configCache.Unlock()
+		return entry.config, nil
+	}
+	configCache.Unlock()
 
 	// var buf bytes.Buffer
 	fi, err := os.Open(path_string)
@@ -288,17 +443,25 @@ func readConfig(path_string string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	if err := gzreader.Close(); err != nil {
+		return Config{}, err
+	}
 
 	var config Config
 
 	// we unmarshal our byteArray which contains our
 	// jsonFile's content into 'users' which we defined above
-	json.Unmarshal(byteValue, &config)
-
-	if err := gzreader.Close(); err != nil {
+	if err := json.Unmarshal(byteValue, &config); err != nil {
 		return Config{}, err
 	}
 	config.projectDir = filepath.Dir(filepath.Dir(path_string)) // <project>/.ror/config
+
+	// cache the parsed config together with the modification time we
+	// checked above, so subsequent calls can skip re-parsing while the
+	// file on disk is unchanged.
+	configCache.Lock()
+	configCache.entries[cacheKey] = cachedConfig{mtime: fileInfo.ModTime(), config: config}
+	configCache.Unlock()
 
 	return config, nil
 }
@@ -326,8 +489,30 @@ func (config Config) writeConfig() bool {
 		log.Fatal(err)
 	}
 
-	err = os.WriteFile(dir_path, buf.Bytes(), 0600)
+	// Atomic write: write to a temp file in the same directory and rename it
+	// into place, so a crash or Ctrl-C mid-write never leaves a truncated or
+	// partially-written config file behind (the previous file stays intact
+	// until the rename swaps it in).
+	tmp, err := os.CreateTemp(filepath.Dir(dir_path), ".config-*.tmp")
 	if err != nil {
+		log.Fatal(err)
+	}
+	tmpName := tmp.Name()
+	if _, werr := tmp.Write(buf.Bytes()); werr != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		log.Fatal(werr)
+	}
+	if cerr := tmp.Close(); cerr != nil {
+		os.Remove(tmpName)
+		log.Fatal(cerr)
+	}
+	if err := os.Chmod(tmpName, 0600); err != nil {
+		os.Remove(tmpName)
+		log.Fatal(err)
+	}
+	if err := os.Rename(tmpName, dir_path); err != nil {
+		os.Remove(tmpName)
 		log.Fatal(err)
 	}
 
@@ -422,6 +607,17 @@ func isTerminal() bool {
 	}
 	return isTerminalVal
 }
+
+// stdoutIsTTY is computed once at startup. It reports whether stdout is
+// connected to a real terminal. It is false when stdout is a pipe or
+// redirected to a file — exactly the cases where terminal-only output (ASCII
+// art, ANSI escape sequences) must be suppressed, because it would be noise in
+// the captured stream (e.g. `ror ... | ...`, or an MCP client reading the CLI's
+// output over a pipe). Only stdout matters here: that is where the graphics go.
+var stdoutIsTTY = func() bool {
+	fileInfo, err := os.Stdout.Stat()
+	return err == nil && (fileInfo.Mode()&os.ModeCharDevice) != 0
+}()
 
 // printImage2ASCII prints the image as ASCII art
 func printImage2SingleRune(img image.Image, PhotometricInterpretation string, PixelPaddingValue int) string {
@@ -633,7 +829,7 @@ func printImage2Runes(img image.Image, PhotometricInterpretation string, PixelPa
 		sum += histogram[i]
 	}
 	if len(clip) != 2 {
-		clip = []float32{5, 99}
+		clip = []float32{5, 99.5}
 	}
 	//fmt.Println("clip: ", clip)
 
@@ -809,6 +1005,323 @@ func printImage2ASCII(img image.Image, PhotometricInterpretation string, PixelPa
 	return buf.Bytes()
 }
 
+// terminalColorMode reports the highest color depth the current terminal is
+// likely to render: 2 = 24-bit truecolor, 1 = 256-color, 0 = no color. It lets
+// the renderer pick the most detailed encoding that will actually display
+// correctly instead of emitting escapes the terminal cannot parse.
+func terminalColorMode() int {
+	if os.Getenv("NO_COLOR") != "" {
+		return 0
+	}
+	colorterm := strings.ToLower(os.Getenv("COLORTERM"))
+	termName := strings.ToLower(os.Getenv("TERM"))
+	if colorterm == "truecolor" || colorterm == "24bit" ||
+		strings.Contains(termName, "truecolor") || strings.Contains(termName, "24bit") {
+		return 2
+	}
+	if termName == "dumb" {
+		return 0
+	}
+	return 1
+}
+
+// mapGrayLevel maps a 16-bit grayscale sample into the 0..255 range using the
+// computed display window starting at min2 with span denom.
+func mapGrayLevel(v uint16, min2, denom int64) int {
+	pos := int(float64(int64(v)-min2) * 255.0 / float64(denom))
+	if pos < 0 {
+		return 0
+	}
+	if pos > 255 {
+		return 255
+	}
+	return pos
+}
+
+var grayLevelStyleTags = func() [256]string {
+	var tags [256]string
+	for level := range tags {
+		tags[level] = fmt.Sprintf("#%02x%02x%02x", level, level, level)
+	}
+	return tags
+}()
+
+// decodeGray16 flattens a *image.Gray16 into a row-major []uint16. image.Gray16
+// stores 2 bytes per pixel in big-endian order (Pix is []uint8), so each 16-bit
+// value is reconstructed from two bytes.
+func decodeGray16(g16 *image.Gray16) []uint16 {
+	w := g16.Rect.Dx()
+	h := g16.Rect.Dy()
+	pix := make([]uint16, 0, w*h)
+	for y := g16.Rect.Min.Y; y < g16.Rect.Max.Y; y++ {
+		for x := g16.Rect.Min.X; x < g16.Rect.Max.X; x++ {
+			i := g16.PixOffset(x, y)
+			pix = append(pix, uint16(g16.Pix[i])<<8|uint16(g16.Pix[i+1]))
+		}
+	}
+	return pix
+}
+
+// signed16GrayValue maps signed 16-bit pixel ordering to the unsigned Gray16 range.
+func signed16GrayValue(v uint16) uint16 {
+	return v ^ 0x8000
+}
+
+// grayWindow computes a display window [min2, max99] from a percentile clip of
+// the pixel-value histogram, ignoring padding values. It returns ok=false if the
+// image has no usable pixels. clip must hold two percentages (e.g. {5, 95});
+// otherwise {5, 95} is used.
+func grayWindow(pix []uint16, padVal int, clip []float32) (int64, int64, bool) {
+	var minVal, maxVal int64 = 65535, 0
+	any := false
+	for _, v := range pix {
+		if padVal != 32768 && int(v) == padVal {
+			continue
+		}
+		if !any {
+			minVal, maxVal = int64(v), int64(v)
+			any = true
+		}
+		if int64(v) < minVal {
+			minVal = int64(v)
+		}
+		if int64(v) > maxVal {
+			maxVal = int64(v)
+		}
+	}
+	if !any {
+		return 0, 0, false
+	}
+	if len(clip) != 2 {
+		clip = []float32{5, 95}
+	}
+	min2, max99 := minVal, maxVal
+	if maxVal > minVal {
+		const bins = 1024
+		var histogram [1024]int
+		for _, v := range pix {
+			if padVal != 32768 && int(v) == padVal {
+				continue
+			}
+			idx := int(float64(int64(v)-minVal) / float64(maxVal-minVal) * float64(bins-1))
+			if idx < 0 {
+				idx = 0
+			}
+			if idx > bins-1 {
+				idx = bins - 1
+			}
+			if idx != 0 && idx != bins-1 {
+				histogram[idx]++
+			}
+		}
+		sum := 0
+		for i := 1; i < bins-1; i++ {
+			sum += histogram[i]
+		}
+		if sum > 0 {
+			s := histogram[0]
+			for i := 1; i < bins; i++ {
+				if float32(s) >= float32(sum)*clip[0]/100.0 {
+					min2 = minVal + int64(float64(i)/float64(bins)*float64(maxVal-minVal))
+					break
+				}
+				s += histogram[i]
+			}
+			s = histogram[0]
+			for i := 1; i < bins; i++ {
+				if float32(s) >= float32(sum)*clip[1]/100.0 {
+					max99 = minVal + int64(float64(i)/float64(bins)*float64(maxVal-minVal))
+					break
+				}
+				s += histogram[i]
+			}
+		}
+	}
+	return min2, max99, true
+}
+
+// printImage2HalfBlocks renders a grayscale image using Unicode upper-half-block
+// characters: one terminal cell carries two vertically stacked pixels, doubling
+// the vertical resolution of one-character-per-pixel ASCII art. The two pixel
+// levels are encoded as foreground/background color — 24-bit truecolor when the
+// terminal supports it, otherwise the 256-color palette. Pixels equal to padVal
+// (the DICOM padding margin) are left blank.
+func printImage2HalfBlocks(g16 *image.Gray16, clip []float32, padVal int) string {
+	w := g16.Rect.Dx()
+	h := g16.Rect.Dy()
+	cells := h / 2
+	if cells < 1 {
+		cells = 1
+	}
+
+	pix := decodeGray16(g16)
+	min2, max99, ok := grayWindow(pix, padVal, clip)
+	if !ok {
+		return ""
+	}
+	denom := max99 - min2
+	if denom == 0 {
+		denom = 1
+	}
+
+	mode := terminalColorMode()
+	half := "▀" // upper half block: top and bottom pixel in one cell
+	buf := new(bytes.Buffer)
+	for y := 0; y < cells; y++ {
+		for x := 0; x < w; x++ {
+			top := pix[(y*2)*w+x]
+			bot := pix[(y*2+1)*w+x]
+			topPad := padVal != 32768 && int(top) == padVal
+			botPad := padVal != 32768 && int(bot) == padVal
+			if topPad && botPad {
+				buf.WriteString("\x1b[0m ")
+				continue
+			}
+			topLvl := mapGrayLevel(top, min2, denom)
+			botLvl := mapGrayLevel(bot, min2, denom)
+			if mode == 2 {
+				if topPad {
+					buf.WriteString("\x1b[39m")
+				} else {
+					fmt.Fprintf(buf, "\x1b[38;2;%d;%d;%dm", topLvl, topLvl, topLvl)
+				}
+				if botPad {
+					buf.WriteString("\x1b[49m")
+				} else {
+					fmt.Fprintf(buf, "\x1b[48;2;%d;%d;%dm", botLvl, botLvl, botLvl)
+				}
+			} else {
+				if topPad {
+					buf.WriteString("\x1b[39m")
+				} else {
+					fmt.Fprintf(buf, "\x1b[38;5;%dm", 232+topLvl*23/255)
+				}
+				if botPad {
+					buf.WriteString("\x1b[49m")
+				} else {
+					fmt.Fprintf(buf, "\x1b[48;5;%dm", 232+botLvl*23/255)
+				}
+			}
+			buf.WriteString(half)
+		}
+		buf.WriteByte('\n')
+	}
+	buf.WriteString("\x1b[0m")
+	return buf.String()
+}
+
+// printImage2RunesHalfBlocks is the tview counterpart of printImage2HalfBlocks.
+// It renders the same two-pixels-per-cell half-block image, but emits tview's
+// inline color tags — "[#rrggbb:#rrggbb]▀" — where the first color is the
+// foreground (top pixel) and the second is the background (bottom pixel). This
+// lets the image be displayed inside a tview TextView, which does not parse raw
+// ANSI escapes. Pixels equal to padVal (the DICOM padding margin) are left blank.
+func printImage2RunesHalfBlocks(g16 *image.Gray16, clip []float32, padVal int) string {
+	w := g16.Rect.Dx()
+	h := g16.Rect.Dy()
+	cells := h / 2
+	if cells < 1 {
+		cells = 1
+	}
+	pix := decodeGray16(g16)
+	min2, max99, ok := grayWindow(pix, padVal, clip)
+	if !ok {
+		return ""
+	}
+	denom := max99 - min2
+	if denom == 0 {
+		denom = 1
+	}
+
+	buf := new(bytes.Buffer)
+	for y := 0; y < cells; y++ {
+		for x := 0; x < w; x++ {
+			top := pix[(y*2)*w+x]
+			bot := pix[(y*2+1)*w+x]
+			topPad := padVal != 32768 && int(top) == padVal
+			botPad := padVal != 32768 && int(bot) == padVal
+			if topPad && botPad {
+				buf.WriteString("[-:-] ") // reset both colors, blank cell
+				continue
+			}
+			fg := "-"
+			if !topPad {
+				fg = grayLevelStyleTags[mapGrayLevel(top, min2, denom)]
+			}
+			bg := "-"
+			if !botPad {
+				bg = grayLevelStyleTags[mapGrayLevel(bot, min2, denom)]
+			}
+			buf.WriteString("[")
+			buf.WriteString(fg)
+			buf.WriteString(":")
+			buf.WriteString(bg)
+			buf.WriteString("]▀")
+		}
+		buf.WriteByte('\n')
+	}
+	return buf.String()
+}
+
+// defaultCellAspect is the assumed height:width ratio of a single terminal
+// cell (the classic 1:2 width:height monospaced font), used when the real
+// aspect cannot be measured.
+const defaultCellAspect = 2.0
+
+// cellAspect measures the height:width ratio of a single cell of the current
+// terminal: TIOCGWINSZ reports the window in pixels and in cells, so the pixel
+// size of one character (and thus the font's aspect) follows by division (see
+// terminalCellPixelSize). When stdout is not a terminal, the emulator does not
+// report pixel sizes, or the result is implausible, the classic 1:2 assumption
+// is used.
+func cellAspect() float64 {
+	w, h, ok := terminalCellPixelSize(os.Stdout.Fd())
+	if !ok || w <= 0 {
+		return defaultCellAspect
+	}
+	aspect := float64(h) / float64(w)
+	if aspect < 0.5 || aspect > 4.0 {
+		return defaultCellAspect
+	}
+	return aspect
+}
+
+// fitImageGrid returns the terminal cell grid (twidth, cells) that displays a
+// 4:3 image inside a viewer of width vw cells and printable height
+// printableHeight cells, letting the tighter constraint win on BOTH dimensions.
+//
+// A 4:3 image looks correct when the cell grid has the ratio
+// twidth/cells = 4/3 * cellHeight/cellWidth, where cellHeight/cellWidth is the
+// measured aspect of one terminal cell (cellAspect; the classic 1:2 font gives
+// the old 8:3 ratio). Using the measured aspect fixes the image appearing
+// squished vertically when the font is not exactly 1:2. In a narrow window the
+// width limits the height; in a wide window the height limits the width
+// (rather than stretching the image to the full width, which happened before).
+func fitImageGrid(vw, printableHeight int) (twidth, cells int) {
+	return fitImageGridAspect(vw, printableHeight, cellAspect())
+}
+
+// fitImageGridAspect is the aspect-parameterized computation behind
+// fitImageGrid, factored out so it can be tested with a fixed aspect.
+func fitImageGridAspect(vw, printableHeight int, aspect float64) (twidth, cells int) {
+	if aspect <= 0 {
+		aspect = defaultCellAspect
+	}
+	gridH := float64(vw) * 3.0 / (4.0 * aspect)
+	if float64(printableHeight) < gridH {
+		gridH = float64(printableHeight)
+	}
+	cells = int(math.Round(gridH))
+	twidth = int(math.Round(gridH * 4.0 * aspect / 3.0))
+	if cells < 1 {
+		cells = 1
+	}
+	if twidth < 1 {
+		twidth = 1
+	}
+	return twidth, cells
+}
+
 // Scale uses a different package for rescaling the image
 func Scale(src image.Image, rect image.Rectangle, scale draw.Scaler) image.Image {
 	dst := image.NewRGBA(rect)
@@ -837,16 +1350,20 @@ func showDataset(dataset dicom.Dataset, counter int, path string, info string, v
 	}
 	// This value seems to be defined in the original data format (before complement-2)
 	var PixelPaddingValue int = 0
+	var hasPixelPaddingValue bool
 	PixelPaddingValueVal, err := dataset.FindElementByTag(tag.PixelPaddingValue)
 	if err == nil {
 		PixelPaddingValue = dicom.MustGetInts(PixelPaddingValueVal.Value)[0]
+		hasPixelPaddingValue = true
 	}
 
 	//langFmt := message.NewPrinter(language.English)
 
 	pixelDataInfo := dicom.MustGetPixelDataInfo(pixelDataElement.Value)
 	for _, fr := range pixelDataInfo.Frames {
-		fmt.Printf("\033[0;0f") // go to top of the screen
+		if stdoutIsTTY {
+			fmt.Printf("\033[0;0f") // go to top of the screen
+		}
 
 		// we can try to convert the image here based on the pixel representation
 		var img image.Image
@@ -867,31 +1384,53 @@ func showDataset(dataset dicom.Dataset, counter int, path string, info string, v
 					fmt.Println("Error: Could not convert raw data to []uint16")
 					continue
 				}
-				currValue := rawData[0]
-				currValue2 := complement2(currValue)
-				PixelPaddingValue = int(32768) + int(currValue2)
+				// keep the padding value in the same range as the pixel values we
+				// display (GetImage passes unsigned values through unchanged)
+				PixelPaddingValue = int(rawData[0])
 			} else {
+				// 32768 disables padding blanking in the renderer
 				PixelPaddingValue += int(32768)
 			}
-			rawDataSlice, ok := native_img.RawDataSlice().([]uint16)
-			if !ok {
-				fmt.Println("Error: Could not convert raw data to []uint16")
-				continue
-			}
-			for i := 0; i < native_img.Rows(); i++ {
-				for j := 0; j < native_img.Cols(); j++ {
-					currValue := uint16(rawDataSlice[i*native_img.Cols()+j])
-					currValue2 := complement2(currValue)
-					// the GetImage function will convert everything to uint16 later
-					// so any values we might have here that are negative will be gone
-					// lets shift into the positive range here (dah)
-
-					rawDataSlice[i*native_img.Cols()+j] = (uint16)(32768 + int(currValue2))
-				}
-			}
+			// Do NOT transform the frame's raw data in place (the old code applied
+			// v -> 32768-v to the shared buffer on every render). That map is its
+			// own inverse, so displaying the same cached dataset twice toggled
+			// between an inverted and a correct image (visible in the TUI
+			// animation: inverted, correct, inverted, ...). Unsigned values are
+			// already in the positive range and the renderer auto-windows the
+			// display, so the shift served no purpose.
 			img, err = native_img.GetImage()
 			if err != nil {
 				fmt.Println(err)
+			}
+		} else if convertHere && PixelRepresentation == 1 {
+			native_img, err := fr.GetNativeFrame()
+			if err != nil {
+				fmt.Println(err)
+				continue
+			}
+			if native_img.BitsPerSample() == 16 {
+				rawData, ok := native_img.RawDataSlice().([]uint16)
+				if !ok || len(rawData) != native_img.Rows()*native_img.Cols() {
+					fmt.Println("Error: Could not convert signed 16-bit raw data")
+					continue
+				}
+				signedImage := image.NewGray16(image.Rect(0, 0, native_img.Cols(), native_img.Rows()))
+				for idx, value := range rawData {
+					gray := signed16GrayValue(value)
+					signedImage.SetGray16(idx%native_img.Cols(), idx/native_img.Cols(), color.Gray16{Y: gray})
+				}
+				img = signedImage
+				if hasPixelPaddingValue {
+					PixelPaddingValue = int(signed16GrayValue(uint16(PixelPaddingValue)))
+				} else {
+					// 32768 disables padding blanking in the renderer.
+					PixelPaddingValue = 32768
+				}
+			} else {
+				img, err = fr.GetImage()
+				if err != nil {
+					fmt.Println(err)
+				}
 			}
 		} else {
 			img, err = fr.GetImage() // The Go image.Image for this frame
@@ -916,63 +1455,72 @@ func showDataset(dataset dicom.Dataset, counter int, path string, info string, v
 		} else {
 			globalWidth = 192 / 2
 		} */
-		if viewer != nil {
-			_, _, globalWidth, globalHeight = viewer.GetInnerRect()
-		} else {
-			globalWidth = 192 / 2
-			globalHeight = 192 / 2
-		}
-		twidth := globalWidth
-		theight := int(math.Round(float64(globalWidth) / (80.0 / 30.0)))
-
 		origbounds := img.Bounds()
 		orig_width, orig_height := origbounds.Max.X, origbounds.Max.Y
-		newImage := image.NewGray16(image.Rect(0, 0, twidth, theight))
 
-		draw.ApproxBiLinear.Scale(newImage, image.Rect(0, 0, twidth, theight), img, origbounds, draw.Over, nil)
-
-		//bounds := newImage.Bounds()
-		// width, height := bounds.Max.X, bounds.Max.Y
-		//p := printImage2ASCII(newImage, PhotometricInterpretation, PixelPaddingValue)
-		//p := printImage2Runes(newImage, PhotometricInterpretation, PixelPaddingValue)
-		//p := printImage2SingleRune(newImage, PhotometricInterpretation, PixelPaddingValue)
-
-		//fmt.Printf("%s", string(p))
 		if viewer != nil {
-			// remove some lines from the top and bottom of the image (fit image into limited height space)
-			offset := []int{0, 0}
+			// TUI path: render half-blocks (two pixels stacked per cell) using
+			// tview's inline color tags — a tview TextView does not parse raw ANSI
+			// escapes, so we use its own "[#rrggbb:#rrggbb]" syntax instead.
+			_, _, vw, _ := viewer.GetInnerRect()
 			_, _, _, printableHeight := viewer.Box.GetInnerRect()
-			if printableHeight < theight {
-				offset[0] = (theight - printableHeight) / 2
-				offset[1] = (theight - printableHeight - offset[0])
+			// Fit a 4:3 image into the viewer, keeping the aspect ratio in both
+			// directions (see fitImageGrid). Half-blocks give two pixels of
+			// vertical detail per cell, so the pixel grid is twice as tall.
+			twidth, cells := fitImageGrid(vw, printableHeight)
+			theight := cells * 2
+			newImage := image.NewGray16(image.Rect(0, 0, twidth, theight))
+			// Catmull-Rom keeps edges sharper than ApproxBiLinear on high-contrast
+			// DICOM images.
+			draw.CatmullRom.Scale(newImage, newImage.Bounds(), img, origbounds, draw.Over, nil)
+
+			p := printImage2RunesHalfBlocks(newImage, clip, PixelPaddingValue)
+			// tview always renders text from the top of the pane (no vertical
+			// alignment), so pad the top with blank lines to center the image
+			// vertically when it is shorter than the printable area.
+			if topPad := (printableHeight - cells) / 2; topPad > 0 {
+				p = strings.Repeat("\n", topPad) + p
 			}
-			// fmt.Printf("Printable Height %d, theight: %d, offset[0]: %d, offset[1]: %d", printableHeight, theight, offset[0], offset[1])
-
-			p := printImage2Runes(newImage, PhotometricInterpretation, PixelPaddingValue, clip, offset)
 			viewer.Clear()
-			//app.SetFocus(viewer)
-			//footer.Clear()
-			//structure.Clear()
-			//text := tview.createTextNode(p)
 			viewer.SetText(p)
-
-			// fmt.Fprintf(viewer, "%s", string(p))
-			return orig_width, orig_height
-			// langFmt.Printf("\033[2K[%d] %s (%dx%d)\n", counter+1, path, orig_width, orig_height)
-			//  fmt.Fprintf(footer, langFmt.Sprintf("\033[2K[%d] %s (%dx%d)\n", counter+1, path, orig_width, orig_height))
-			//fmt.Fprintf(footer, langFmt.Sprintf("[%d] %s (%dx%d)\n", counter+1, path, orig_width, orig_height))
-			//if len(info) > 0 {
-			//	//fmt.Fprintf(structure, langFmt.Sprintf("\033[2K%s\n%d", info, theight))
-			//	fmt.Fprintf(structure, langFmt.Sprintf("%s", info))
-			//}
-			//app.Draw()
-		} else {
-			p := printImage2ASCII(newImage, PhotometricInterpretation, PixelPaddingValue)
-
-			fmt.Printf("%s", string(p))
-			//langFmt.Printf("\033[2K[%d] %s (%dx%d)\n", counter+1, path, orig_width, orig_height)
 			return orig_width, orig_height
 		}
+
+		// Terminal path. Only render when stdout is a real terminal — when it is a
+		// pipe or a file (e.g. `ror ... | ...`, or an MCP client capturing the
+		// output over a pipe) the ANSI escapes would be noise in the stream, so
+		// suppress them. We still return the dimensions for the caller's metadata
+		// line ("[n] path (WxH)").
+		if !stdoutIsTTY {
+			return orig_width, orig_height
+		}
+
+		// Size to the real terminal. Each half-block cell carries two vertically
+		// stacked pixels, so the target height is twice the row count; a pure-
+		// density fallback uses one pixel per cell instead.
+		cols, rows, gerr := term.GetSize(int(os.Stdout.Fd()))
+		if gerr != nil || cols < 8 {
+			cols = 80
+		}
+		if gerr != nil || rows < 4 {
+			rows = 20
+		}
+		pxPerCell := 2
+		if terminalColorMode() == 0 {
+			pxPerCell = 1
+		}
+		twidth := cols
+		theight := rows * pxPerCell
+		newImage := image.NewGray16(image.Rect(0, 0, twidth, theight))
+		draw.CatmullRom.Scale(newImage, newImage.Bounds(), img, origbounds, draw.Over, nil)
+
+		if terminalColorMode() == 0 {
+			p := printImage2ASCII(newImage, PhotometricInterpretation, PixelPaddingValue)
+			fmt.Printf("%s", string(p))
+		} else {
+			fmt.Print(printImage2HalfBlocks(newImage, clip, PixelPaddingValue))
+		}
+		return orig_width, orig_height
 	}
 	return 0, 0
 }
@@ -995,7 +1543,9 @@ func copyFiles(SelectedSeriesInstanceUID string, SelectedStudyInstanceUID string
 	description.ProcessDataPath = dest_path
 	description.ClassifyTypes = classifyTypes
 	counter := startCounter // we are using this to name DICOM files, not possible here!
-	fmt.Printf("\033[2J\n") // clear the screen
+	if stdoutIsTTY {
+		fmt.Printf("\033[2J\n") // clear the screen
+	}
 
 	var input_path_list []string
 	if _, err := os.Stat(source_path); err != nil && os.IsNotExist(err) {
@@ -1240,6 +1790,117 @@ func copyFiles(SelectedSeriesInstanceUID string, SelectedStudyInstanceUID string
 	return description.NumFiles, description
 }
 
+// copySeriesInfo returns a deep copy of a SeriesInfo so it can be shared with
+// another goroutine without aliasing the backing arrays of its slices.
+func copySeriesInfo(s SeriesInfo) SeriesInfo {
+	cp := s
+	if s.ClassifyTypes != nil {
+		cp.ClassifyTypes = append([]string(nil), s.ClassifyTypes...)
+	}
+	if s.All != nil {
+		cp.All = make([]TagAndValue, len(s.All))
+		for i := range s.All {
+			cp.All[i] = s.All[i]
+			if s.All[i].Value != nil {
+				cp.All[i].Value = append([]string(nil), s.All[i].Value...)
+			}
+		}
+	}
+	if s.Annotations != nil {
+		cp.Annotations = append([]Annotation(nil), s.Annotations...)
+	}
+	if s.SOPInstanceUIDs != nil {
+		cp.SOPInstanceUIDs = append([]string(nil), s.SOPInstanceUIDs...)
+	}
+	return cp
+}
+
+// copyDatasets returns a deep copy of the study/series dataset map so it can
+// be marshalled in a background goroutine while the import loop keeps
+// mutating the original map.
+func copyDatasets(m map[string]map[string]SeriesInfo) map[string]map[string]SeriesInfo {
+	out := make(map[string]map[string]SeriesInfo, len(m))
+	for study, inner := range m {
+		innerCopy := make(map[string]SeriesInfo, len(inner))
+		for series, info := range inner {
+			innerCopy[series] = copySeriesInfo(info)
+		}
+		out[study] = innerCopy
+	}
+	return out
+}
+
+// configCheckpointWriter persists config checkpoints off the import loop.
+// It keeps only the most recent snapshot (latest-wins) and writes it
+// atomically from a single background goroutine, so the caller's file walk
+// never blocks on JSON marshalling, gzip, or the disk write.
+type configCheckpointWriter struct {
+	mu     sync.Mutex
+	latest Config
+	queued bool
+	wake   chan struct{}
+	stopCh chan struct{}
+	done   chan struct{}
+}
+
+func newConfigCheckpointWriter() *configCheckpointWriter {
+	return &configCheckpointWriter{
+		wake:   make(chan struct{}, 1),
+		stopCh: make(chan struct{}),
+		done:   make(chan struct{}),
+	}
+}
+
+// request publishes a snapshot to be persisted. It is cheap and safe to call
+// from the import loop; if a write is already pending it is simply replaced
+// by the newer one.
+func (w *configCheckpointWriter) request(cfg Config) {
+	w.mu.Lock()
+	w.latest = cfg
+	w.queued = true
+	w.mu.Unlock()
+	select {
+	case w.wake <- struct{}{}:
+	default: // a wake is already pending; the writer will pick up the new snapshot
+	}
+}
+
+// start launches the background writer goroutine.
+func (w *configCheckpointWriter) start() {
+	go func() {
+		defer close(w.done)
+		for {
+			select {
+			case <-w.wake:
+				w.flush()
+			case <-w.stopCh:
+				w.flush() // persist the final snapshot on the way out
+				return
+			}
+		}
+	}()
+}
+
+// stop flushes the final snapshot and waits for the writer goroutine to exit.
+// After it returns no background write is in flight.
+func (w *configCheckpointWriter) stop() {
+	close(w.stopCh)
+	<-w.done
+}
+
+// flush persists the newest queued snapshot, if any.
+func (w *configCheckpointWriter) flush() {
+	w.mu.Lock()
+	if !w.queued {
+		w.mu.Unlock()
+		return
+	}
+	cfg := w.latest
+	w.queued = false
+	w.mu.Unlock()
+	cfg.writeConfig()
+}
+
 // dataSets parses the config.Data path for DICOM files.
 // It returns the detected studies and series as collections of paths.
 func dataSets(config Config, previous map[string]map[string]SeriesInfo, processCallback func(counter int, nonDICOM int, numStudies int, numSeries int)) (map[string]map[string]SeriesInfo, error) {
@@ -1271,10 +1932,15 @@ func dataSets(config Config, previous map[string]map[string]SeriesInfo, processC
 	counter := 0
 	nonDICOM := 0
 	langFmt := message.NewPrinter(language.English)
+	// persist periodic config checkpoints in a background goroutine so the
+	// import loop below never blocks on marshal + gzip + disk write
+	checkpoint := newConfigCheckpointWriter()
+	checkpoint.start()
+	defer checkpoint.stop()
 	for p := range input_path_list {
 		err := filepath.Walk(input_path_list[p], func(path string, info os.FileInfo, err error) error {
 			//fmt.Println(path)
-			if info.IsDir() && (info.Name() == ".DS_Store" || info.Name() == "$RECYCLE.BIN") {
+			if info.IsDir() && (info.Name() == ".DS_Store" || info.Name() == "$RECYCLE.BIN" || info.Name() == ".git") {
 				return filepath.SkipDir
 			}
 			if info.IsDir() {
@@ -1285,17 +1951,15 @@ func dataSets(config Config, previous map[string]map[string]SeriesInfo, processC
 			}
 			// every once in a while we should save the datasets - so we can break reading without lossing work
 			if counter > 0 && counter%200 == 0 {
-				dir_path := filepath.Join(config.dir(), ".ror", "config")
-				config2, err := readConfig(dir_path)
-				if err != nil {
-					exitGracefully(errors.New("could not read config file"))
-				}
-				config2.Data.DataInfo = datasets
-				// do we need to copy this - do we need to copy more???
-				config2.Data.Path = config.Data.Path
+				// snapshot the in-memory state (deep copy) so the background
+				// writer can marshal + write it without racing the walk loop,
+				// which keeps adding to `datasets` on this goroutine. The base
+				// config was already loaded in full by the caller before
+				// calling us, so we do not re-read it from disk here.
+				checkpointCfg := config
+				checkpointCfg.Data.DataInfo = copyDatasets(datasets)
+				checkpoint.request(checkpointCfg)
 
-				// write out config again
-				config2.writeConfig()
 				if app != nil {
 					app.Sync()
 				}
@@ -1308,9 +1972,6 @@ func dataSets(config Config, previous map[string]map[string]SeriesInfo, processC
 				if processCallback != nil {
 					processCallback(counter, nonDICOM, len(datasets), numSeries)
 				}
-
-				//file, _ := json.MarshalIndent(config2, "", " ")
-				//_ = ioutil.WriteFile(dir_path, file, 0600)
 			}
 
 			// we could be faster here if we ignore zip files, those are large and we don't want them (?)
@@ -1373,117 +2034,7 @@ func dataSets(config Config, previous map[string]map[string]SeriesInfo, processC
 					//	return s[:len(s)-1]
 					//}
 
-					var all_dicom []*dicom.Element = make([]*dicom.Element, 0)
-					// we should clean out the larger elements based on VR
-					for i := 0; i < len(dataset.Elements); i++ {
-						if !(dataset.Elements[i].ValueRepresentation == tag.VRUInt16List ||
-							dataset.Elements[i].ValueRepresentation == tag.VRUInt32List ||
-							dataset.Elements[i].ValueRepresentation == tag.VRBytes ||
-							dataset.Elements[i].ValueRepresentation == tag.VRPixelData) {
-							all_dicom = append(all_dicom, dataset.Elements[i]) // append(all[:i], all[i+1:]...)
-						}
-					}
-					// now convert for the All secion
-					var all []TagAndValue = make([]TagAndValue, 0)
-					for i := 0; i < len(all_dicom); i++ {
-						var tav TagAndValue
-						tav.Tag.Element = all_dicom[i].Tag.Element
-						tav.Tag.Group = all_dicom[i].Tag.Group
-
-						// special treatments for known value representations
-						if all_dicom[i].RawValueRepresentation == "TM" {
-							tav.Value = all_dicom[i].Value.GetValue().([]string)
-							tav.Type = "time"
-							all = append(all, tav)
-							continue // do not check more
-						}
-
-						if all_dicom[i].RawValueRepresentation == "DT" {
-							tav.Value = all_dicom[i].Value.GetValue().([]string)
-							tav.Type = "datetime"
-							all = append(all, tav)
-							continue // do not check more
-						}
-
-						if all_dicom[i].RawValueRepresentation == "UI" {
-							tav.Value = all_dicom[i].Value.GetValue().([]string)
-							tav.Type = "uid"
-							all = append(all, tav)
-							continue // do not check more
-						}
-
-						switch all_dicom[i].Value.ValueType() {
-						case dicom.Strings:
-							//tav.Value = all_dicom[i].Value.GetValue().([]string)
-							//tav.Type = "categorical"
-							//all = append(all, tav)
-							// First try to parse as numeric if possible
-							strValues := all_dicom[i].Value.GetValue().([]string)
-							isNumeric := true
-
-							// Check if all values can be parsed as numbers
-							for _, val := range strValues {
-								// Skip empty strings
-								if val == "" {
-									continue
-								}
-
-								// Try to parse as float first (more general than int)
-								_, err := strconv.ParseFloat(val, 64)
-								if err != nil {
-									isNumeric = false
-									break
-								}
-							}
-
-							tav.Value = strValues
-							if isNumeric && len(strValues) > 0 {
-								// Convert to numeric representation for consistency
-								numericValues := make([]string, len(strValues))
-								for i, val := range strValues {
-									if val != "" {
-										// fval, _ := strconv.ParseFloat(val, 64)
-										// Format with reasonable precision
-										numericValues[i] = val // fmt.Sprintf("%.6g", fval) // %.6g handles both int and float nicely
-									} else {
-										numericValues[i] = ""
-									}
-								}
-								tav.Value = numericValues
-								tav.Type = "numeric"
-							} else {
-								tav.Type = "categorical"
-							}
-							all = append(all, tav)
-
-						case dicom.Ints:
-							tav.Value = []string{}
-							did := false
-							for _, v := range all_dicom[i].Value.GetValue().([]int) {
-								tav.Value = append(tav.Value, fmt.Sprintf("%d", v))
-								tav.Type = "numeric"
-								did = true
-							}
-							if did {
-								all = append(all, tav)
-							}
-						case dicom.Floats:
-							tav.Value = []string{}
-							did := false
-							for _, v := range all_dicom[i].Value.GetValue().([]float64) {
-								tav.Value = append(tav.Value, fmt.Sprintf("%f", v))
-								tav.Type = "numeric"
-								did = true
-							}
-							if did {
-								all = append(all, tav)
-							}
-						default:
-							// todo: handle sequences here
-							//fmt.Printf("Warning: we don't know that type yet %v\n", all_dicom[i].Value.ValueType())
-							// ...
-						}
-					}
+					all := allTagAndValues(dataset)
 
 					showImages := true
 					if processCallback != nil {
@@ -1543,7 +2094,9 @@ func dataSets(config Config, previous map[string]map[string]SeriesInfo, processC
 						}
 					} else {
 						if processCallback == nil {
-							fmt.Printf("%05d files\r", counter)
+							if stdoutIsTTY {
+								fmt.Printf("%05d files\r", counter)
+							}
 						}
 					}
 
@@ -2052,62 +2605,57 @@ func (ast AST) improveAST(datasets map[string]map[string]SeriesInfo, processCall
 		}
 	}
 
-	// likelihood: we want to minimize this function
+	// likelihood: we want to maximize this function.
+	// A good select statement matches roughly half the series (a balanced split)
+	// and is as simple as possible (few rules).
 	likelihood := func(ast AST) float64 {
 		allSeriesNum := 0.0
 		for _, v := range datasets {
 			allSeriesNum = allSeriesNum + float64(len(v))
 		}
+		// guard against an empty dataset (avoid division by zero below)
+		if allSeriesNum == 0 {
+			return 0
+		}
 
-		// compute the match with the data
-		// this is using the RulesTree, but we only changed the Rs Rules, need to do more here (like copy?)
-
+		// fraction of series matched by this AST (the RulesTree is what is evaluated)
 		a, _ := findMatchingSets(ast, datasets)
-
-		var numSeriesByStudy = make(map[string]int32)
-		for _, vv := range datasets {
-			for siuid := range vv {
-				numSeriesByStudy[siuid] += int32(len(vv))
-			}
-		}
-
-		//  we like to have all a's equally big (studyinstanceuid with same #seriesinstanceuid)
-		var sumX float64
+		var matched float64
 		for _, v := range a {
-			if len(v) == 0 {
-				continue
+			matched = matched + float64(len(v))
+		}
+		frac := matched / allSeriesNum
+
+		// mean should be close to 0.5 -> prefer a balanced split, penalize drift from it
+		score := -math.Abs(frac - 0.5)
+
+		// penalize rule complexity: fewer rules is better.
+		// Count leaves in the RulesTree (the structure findMatchingSets evaluates),
+		// not ast.Rules, which the search does not keep in sync.
+		var countLeaves func(rs RuleSetL) int
+		countLeaves = func(rs RuleSetL) int {
+			n := 0
+			if rs.Rs1 != nil {
+				n += countLeaves(*rs.Rs1)
 			}
-			//numSeries := len(a[k])
-			// number of series for this study
-			SeriesInstanceUID := v[0].SeriesInstanceUID
-			/*			var numSeriesByStudy float64 = 0.0
-						L:
-							for _, vv := range datasets {
-								for siuid := range vv {
-									if SeriesInstanceUID == siuid {
-										numSeriesByStudy = float64(len(vv))
-										break L
-									}
-								}
-							} */
+			if rs.Rs2 != nil {
+				n += countLeaves(*rs.Rs2)
+			}
+			if rs.Leaf1 != nil && rs.Leaf1.Operator != "" {
+				n++
+			}
+			if rs.Leaf2 != nil && rs.Leaf2.Operator != "" {
+				n++
+			}
+			return n
+		}
+		ruleCount := 0
+		for _, rts := range ast.RulesTree {
+			ruleCount += countLeaves(rts.Rs)
+		}
+		score -= 0.05 * float64(ruleCount)
 
-			numSelected := float64(len(v)) / float64(numSeriesByStudy[SeriesInstanceUID])
-			sumX += float64(numSelected)
-		}
-		if len(a) > 0 {
-			sumX = sumX / allSeriesNum
-		} else {
-			sumX = 0
-		}
-		// mean should be close to 0.5
-
-		// compute penalty for the complexity of the rules, more rules is worse
-		var total float64
-		for _, rulelist := range ast.Rules {
-			total = total + float64(len(rulelist.Rs))
-		}
-		b := sumX + 1.0/math.Log2(total+1.0)
-		return b
+		return score
 	}
 	// addRule: add a single rule
 	addRule := func(rules *RuleSet, targetValues map[string][]string) bool {
@@ -2209,7 +2757,7 @@ func (ast AST) improveAST(datasets map[string]map[string]SeriesInfo, processCall
 			if rs.Rs1 == nil {
 				// we have a left leaf
 				if rs.Leaf1 != nil {
-					res = append(res, &(*rs.Leaf1))
+					res = append(res, rs.Leaf1)
 				}
 			} else {
 				erg := traverse(*rs.Rs1)
@@ -2217,7 +2765,7 @@ func (ast AST) improveAST(datasets map[string]map[string]SeriesInfo, processCall
 			}
 			if rs.Rs2 == nil {
 				if rs.Leaf2 != nil {
-					res = append(res, &(*rs.Leaf2))
+					res = append(res, rs.Leaf2)
 				}
 			} else {
 				erg := traverse(*rs.Rs2)
@@ -2267,7 +2815,7 @@ func (ast AST) improveAST(datasets map[string]map[string]SeriesInfo, processCall
 	l := likelihood(ast)
 	var bestRulesetEver AST
 	foundBestRuleset := false
-	bestL2 := math.Inf(1)
+	bestL2 := -math.Inf(1) // track the best (highest) score seen so far
 	for i := 0; i < 100; i++ {
 		if processCallback != nil {
 			processCallback(i+1, 100, bestL2)
@@ -2295,7 +2843,7 @@ func (ast AST) improveAST(datasets map[string]map[string]SeriesInfo, processCall
 		if l2 > l {
 			ast = copyRule
 			l = l2
-			if bestL2 < l2 {
+			if bestL2 > l2 {
 				jast, _ := json.Marshal(ast)
 				json.Unmarshal(jast, &bestRulesetEver)
 				bestL2 = l2
@@ -2306,7 +2854,7 @@ func (ast AST) improveAST(datasets map[string]map[string]SeriesInfo, processCall
 			if prob > 0.99 {
 				ast = copyRule
 				l = l2
-				if bestL2 < l2 {
+				if bestL2 > l2 {
 					jast, _ := json.Marshal(ast)
 					json.Unmarshal(jast, &bestRulesetEver)
 					bestL2 = l2
@@ -2691,7 +3239,8 @@ func findMatchingSets(ast AST, dataInfo map[string]map[string]SeriesInfo) ([][]S
 	} else if ast.Output_level == "series" {
 		// we don't need to do anything here, series is default
 	} else {
-		exitGracefully(fmt.Errorf("Error: unknown from statement, should be series, study, project, or participant"))
+		// give up here, no valid info and error message
+		return [][]SeriesInstanceUIDWithName{}, []string{"Error: unknown \"SELECT FROM XXX...\" statement, should be \"SELECT FROM series|study|project|participant...\""}
 	}
 
 	// we need to check the CheckRules as well - if we have those we might loose some more entries here
@@ -2979,6 +3528,11 @@ func ast2Select(ast AST) string {
 		}
 
 		s := rules.Rs.toString()
+		if len(s) == 0 {
+			// this is a default always true rule
+			s = "everything"
+		}
+
 		if idx2 > 0 {
 			stm = fmt.Sprintf("%s\n  ALSO\n    WHERE series NAMED \"%s\" HAS\n      %s", stm, list_name, s)
 		} else {
@@ -3545,9 +4099,9 @@ func getDetailedStatusInfo(config Config) string {
 	return statusInfo
 }
 
-func isFlagPassed(name string) bool {
+func isFlagPassed(flagSet *flag.FlagSet, name string) bool {
 	found := false
-	flag.Visit(func(f *flag.Flag) {
+	flagSet.Visit(func(f *flag.Flag) {
 		if f.Name == name {
 			found = true
 		}
@@ -3564,9 +4118,9 @@ func createTemplateFolders(dir_path string, init_type string, author_name string
 	}
 
 	// now add the .ror folder
-	if err := os.Mkdir(dir_path, 0700); os.IsExist(err) {
-		return errors.New("directory already exists")
-		//exitGracefully(errors.New("directory already exists"))
+	// create the .ror folder if it is missing; keep it if it already exists
+	if err := os.MkdirAll(dir_path, 0700); err != nil {
+		return err
 	}
 
 	var annotate Annotate
@@ -3590,7 +4144,7 @@ func createTemplateFolders(dir_path string, init_type string, author_name string
 	}
 	data.Viewer = Viewer{
 		TextColor: "#000000",
-		Clip:      []float32{5, 95},
+		Clip:      []float32{1, 99},
 	}
 	if init_type == "bash" {
 		data.CallString = "./stub.sh {}"
@@ -3599,9 +4153,15 @@ func createTemplateFolders(dir_path string, init_type string, author_name string
 	} else if init_type == "repo-url" {
 		data.CallString = "open http://127.0.0.1:8000?_={}"
 	}
+	// only create the config if it is missing, so we never clobber the internal
+	// memory (data associations, etc.) of an already-initialized project
 	data.projectDir = project_dir
-	if !data.writeConfig() {
-		exitGracefully(errors.New("could not write config file"))
+	if _, err := os.Stat(filepath.Join(project_dir, ".ror", "config")); os.IsNotExist(err) {
+		if !data.writeConfig() {
+			exitGracefully(errors.New("could not write config file"))
+		}
+	} else {
+		fmt.Println("This directory already contains a .ror/config, don't overwrite. Skip writing...")
 	}
 	//file, _ := json.MarshalIndent(data, "", " ")
 	//_ = ioutil.WriteFile(dir_path+"/config", file, 0600)
@@ -3667,8 +4227,9 @@ func createTemplateFolders(dir_path string, init_type string, author_name string
 	}
 	// virtualization environment
 	virt_path := project_dir + "/.ror/virt"
-	if err := os.Mkdir(virt_path, 0755); os.IsExist(err) {
-		exitGracefully(errors.New("directory exist already"))
+	// create the .ror/virt folder if missing; keep it if it already exists
+	if err := os.MkdirAll(virt_path, 0755); err != nil {
+		return err
 	}
 	// classification rules so we can overwrite what ror does on its own
 	classify_dicom_path2 := project_dir + "/.ror/classifyDICOM.json"
@@ -3676,8 +4237,9 @@ func createTemplateFolders(dir_path string, init_type string, author_name string
 
 	// example ontology
 	ontology_path := project_dir + "/.ror/ontologies"
-	if err := os.Mkdir(ontology_path, 0755); os.IsExist(err) {
-		exitGracefully(errors.New("directory exist already"))
+	// create the .ror/ontologies folder if missing; keep it if it already exists
+	if err := os.MkdirAll(ontology_path, 0755); err != nil {
+		return err
 	}
 	ontology_path = project_dir + "/.ror/ontologies/body_parts_DICOM.json"
 	createStub(ontology_path, ontology_body_parts_dicom)
@@ -3932,17 +4494,18 @@ func main() {
 				initCommand.PrintDefaults()
 				return
 			}
-			// we expect a path first
+			// we expect a path first (or it could be in -input_dir)
 			values := initCommand.Args()
-			if len(values) != 1 {
-				exitGracefully(errors.New("we need a single path entry specified"))
-			} else {
+			if len(values) == 1 && input_dir != "." {
+				fmt.Printf("Warning: conflicting arguments -input_dir=\"%s\" and positional argument=\"%s\". Will use the positional argument (%s).\n", input_dir, initCommand.Arg(0), initCommand.Arg(0))
+			}
+			if len(values) == 1 {
 				input_dir = initCommand.Arg(0)
 			}
 
 			dir_path := input_dir + "/.ror"
 			if _, err := os.Stat(dir_path); !os.IsNotExist(err) {
-				exitGracefully(errors.New("this directories has already been initialized. Delete the .ror directory to do this again"))
+				fmt.Println("Info: a .ror folder already exists in \"" + input_dir + "\". Completing the project - existing files are kept, missing files are created.")
 			}
 			// do we know the author information?, do we need to know?
 			// Instead we should ask for the user token and secret so we can
@@ -4239,6 +4802,11 @@ func main() {
 					footer.SetBorder(false)
 					footer.SetTitle("File")
 					viewer.SetBorder(true).SetTitle("DICOM")
+					// The rendered image is fit to the viewer (and can be narrower
+					// and shorter than the pane), so center it instead of hugging
+					// the left, and never wrap its lines.
+					viewer.SetTextAlign(tview.AlignCenter)
+					viewer.SetWrap(false)
 
 					flex := tview.NewFlex().SetDirection(tview.FlexRow).
 						AddItem(tview.NewFlex().SetDirection(tview.FlexColumn).
@@ -4290,6 +4858,11 @@ func main() {
 				}
 				config.Data.DataInfo = studies
 				config.Data.Path = data_path
+				postfix := "ies"
+				if len(studies) == 1 {
+					postfix = "y"
+				}
+				config.Data.Message = fmt.Sprintf("%d DICOM stud%s", len(studies), postfix)
 				if config_temp_directory == "" {
 					fmt.Printf("\033[1mWhat's next?\033[0m\nFor testing a workflow you might next want to set the temp directory\n\n\t"+
 						"%s config --temp_directory \"<folder>\"\n\nExample trigger data folders will appear there.\n",
@@ -4300,6 +4873,7 @@ func main() {
 				// empty out the existing data before adding new data
 				config.Data.DataInfo = make(map[string]map[string]SeriesInfo)
 				config.Data.Path = ""
+				config.Data.Message = "No DICOM data"
 			}
 			if author_name != "" {
 				config.Author.Name = author_name
@@ -4393,10 +4967,10 @@ func main() {
 				config.Viewer.Clip[1] = float32(config_clip_1)
 			}
 			// check if the user provided this argument, only change if that is the case (don't change the value if some clips exists from before)
-			if isFlagPassed("clip0") {
+			if isFlagPassed(configCommand, "clip0") {
 				config.Viewer.Clip[0] = float32(config_clip_0)
 			}
-			if isFlagPassed("clip1") {
+			if isFlagPassed(configCommand, "clip1") {
 				config.Viewer.Clip[1] = float32(config_clip_1)
 			}
 			if project_name_string != "" {
@@ -4587,9 +5161,10 @@ func main() {
 				if err == nil {
 					var newConfig Config
 					json.Unmarshal(tt, &newConfig)
-					newConfig.Data.DataInfo = nil     // hide the data
-					newConfig.ProjectToken = "hidden" // hide the project token
-					newConfig.Annotate = Annotate{}   // hide the annotation
+					newConfig.Data.Message = fmt.Sprintf("Number of studies: %d. To get additional information, add the --all option.", len(newConfig.Data.DataInfo)) // summary message keep
+					newConfig.Data.DataInfo = nil                                                                                                                     // hide the data
+					newConfig.ProjectToken = "hidden"                                                                                                                 // hide the project token
+					newConfig.Annotate = Annotate{}                                                                                                                   // hide the annotation
 					file, _ := json.MarshalIndent(newConfig, "", "  ")
 					fmt.Println(string(file))
 				} else {
@@ -5002,8 +5577,9 @@ func main() {
 			// remove any spaces in the project name, make it lower-case
 			projectName = strings.Replace(projectName, " ", "_", -1)
 			projectName = strings.ToLower(projectName)
-			fmt.Println("\nWe will assume a python/pip based workflow and fall back to using conda.")
+			fmt.Println("\nWe will assume a python/pip based workflow and fall back to using uv.")
 			fmt.Println("There is no automated build, please follow these instructions.")
+			fmt.Println("\nCheck that 'ror init' created the .ror/virt/Dockerfile, entrypoint.sh and stub.py files.")
 			fmt.Println("\nThere are only two steps that need to be done, create a list of")
 			fmt.Println("requirements and build a container. Run pip freeze to update the")
 			fmt.Println("list of python packages (requires pip):")
@@ -5016,15 +5592,15 @@ func main() {
 			fmt.Println("inside the container. If that is the case it is best to use a virtual environment.")
 			fmt.Println("The list of dependencies inside a new virtual environment easier to handle as only")
 			fmt.Println("the essential packages for your workflow will be part of the container.")
-			fmt.Println("\nCreate a new conda environment with")
-			fmt.Printf("\n\tconda create --name workflow_%s python=3.8\n", projectName)
-			fmt.Printf("\tconda activate workflow_%s\n", projectName)
-			fmt.Printf("\tconda install -c conda-forge pydicom numpy matplotlib\n")
+			fmt.Println("\nCreate a new uv environment with")
+			fmt.Printf("\n\tuv venv --python 3.12\n")
+			fmt.Printf("\tsource .venv/bin/activate\n")
+			fmt.Printf("\tuv pip install pydicom numpy matplotlib\n")
 			fmt.Printf("\nAdjust the list of packages based on your workflow. The above list should be\n")
 			fmt.Printf("sufficient for the default workflow. Now repeat the above steps.\n")
 			fmt.Println("\nA corresponding yml file can be created with:")
-			fmt.Println("\n\tconda env export --name \"name\" >", path.Join(input_dir, ".ror", "virt", "requirements.yml"))
-			fmt.Println("\nwhere \"name\" is the name of your docker environment. Create the container now with:")
+			fmt.Println("\n\tuv export --format requirements-txt > ", path.Join(input_dir, ".ror", "virt", "requirements.txt"))
+			fmt.Println("\nCreate the container with:")
 			fmt.Println("\n\tdocker build --no-cache --build-arg conda-env=\"name\" -t", fmt.Sprintf("workflow_%s", projectName), "-f", path.Join(input_dir, ".ror", "virt", "Dockerfile"), ".")
 
 			fmt.Println("\n\nSimulate a docker based processing workflow using one of the trigger generated folders:")
