@@ -15,7 +15,7 @@ import (
 // frame's raw pixel buffer in place (v -> 32768-v), and that map is its own
 // inverse: every render of the same cached dataset toggled between two images.
 //
-// The test needs a real unsigned 16-bit DICOM file, provided via ROR_TEST_DICOM.
+// The test needs a real native 16-bit DICOM file, provided via ROR_TEST_DICOM.
 func TestShowDatasetRendersAreStable(t *testing.T) {
 	path := os.Getenv("ROR_TEST_DICOM")
 	if path == "" {

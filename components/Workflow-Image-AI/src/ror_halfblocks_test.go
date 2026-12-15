@@ -251,3 +251,29 @@ func TestMapGrayLevel(t *testing.T) {
 		t.Errorf("above window -> 255, got %d", got)
 	}
 }
+
+func TestSigned16GrayValuePreservesOrdering(t *testing.T) {
+	tests := []struct {
+		value int16
+		want  uint16
+	}{
+		{value: -32768, want: 0},
+		{value: -2000, want: 30768},
+		{value: -1024, want: 31744},
+		{value: 0, want: 32768},
+		{value: 3463, want: 36231},
+		{value: 32767, want: 65535},
+	}
+
+	var previous uint16
+	for i, tc := range tests {
+		got := signed16GrayValue(uint16(tc.value))
+		if got != tc.want {
+			t.Errorf("signed16GrayValue(%d) = %d, want %d", tc.value, got, tc.want)
+		}
+		if i > 0 && got <= previous {
+			t.Errorf("mapping is not increasing: %d mapped to %d after %d", tc.value, got, previous)
+		}
+		previous = got
+	}
+}
